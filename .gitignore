@@ -1,0 +1,13 @@
+/lib/
+/native/build/
+
+/docs/
+/doc/
+/bin/
+/.shards/
+/.crystal/
+/shard.lock
+/shard.override.yml
+*.dwarf
+*.dSYM/
+**/.DS_Store

@@ -1,0 +1,18 @@
+name: garnet-audio
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+scripts:
+  postinstall: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel 6
+dependencies:
+  # Only `garnet-audio/plugin` needs the runtime (and through it the ECS).
+  garnet-runtime:
+    path: ../runtime
+  garnet-content:
+    path: ../content
+  garnet-math:
+    path: ../math
+  # `Garnet::ReleaseQueue` (finalizers defer native releases to the owner
+  # thread) and `Garnet::CommandQueue` (plugin <-> mixer thread).
+  garnet-jobs:
+    path: ../jobs

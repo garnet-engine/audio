@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(garnet_audio LANGUAGES C)
+if(CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|visionOS)$")
+    enable_language(OBJC)
+    set_source_files_properties(bridge.c PROPERTIES LANGUAGE OBJC)
+endif()
+add_library(garnet-audio STATIC bridge.c)
+target_compile_features(garnet-audio PRIVATE c_std_11)

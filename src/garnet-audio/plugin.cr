@@ -1,0 +1,836 @@
+require "garnet-runtime"
+require "garnet-jobs/pipeline"
+require "../garnet-audio"
+
+module Garnet::Audio
+  # Identifies a sound started through `Output`. Unlike a `Voice`, a cue is
+  # assigned on the world thread, so it is usable immediately.
+  record Cue, id : UInt64
+
+  # Emitted into the world when a cue finishes, is stopped or fails.
+  record CueFinished, cue : Cue, kind : CompletionKind, error : String? = nil
+
+  # Emitted into the world when a command or the output device fails on the
+  # mixer thread. Playback continues where possible.
+  record OutputError, message : String
+
+  # Marker resource installed on a `Garnet::World` by offline capture harnesses
+  # (`App::Capture`) so `Audio::Plugin` mixes deterministically on the world
+  # thread instead of opening a hardware playback device.
+  struct OfflineCapture
+  end
+
+  # Mix group a cue plays on. Each is a bus under the master bus.
+  enum Channel
+    Master
+    Music
+    Effects
+    Ambience
+    Dialogue
+  end
+
+  # The world-side audio interface, installed as a resource by `Audio::Plugin`.
+  #
+  # Every method only records a command, so it is safe and cheap to call from
+  # any system on the world thread. Commands reach the mixer in the `Audio`
+  # phase of the same frame, in call order. Arguments are validated
+  # immediately; a failure on the mixer thread (for example a missing stream
+  # file) arrives as an `OutputError` or `CueFinished` event.
+  class Output
+    # :nodoc:
+    # Command payloads. Plain values, so queuing one doesn't allocate.
+    module Op
+      record Play, cue : Cue, sound : Sound, channel : Channel, gain : Float32, pitch : Float32, pan : Float32,
+        loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0
+      record PlayAt, cue : Cue, sound : Sound, channel : Channel, position : Position, range : Float64,
+        gain : Float32, pitch : Float32, delay : Float64, voice_limit : Int32, looping : Bool
+      record Place, cue : Cue, position : Position, range : Float64, gain : Float32
+      record Listeners, count : Int32
+      record ListenerAt, listener : Listener
+      record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool
+      record Stop, cue : Cue
+      record Gain, cue : Cue, gain : Float32
+      record Pan, cue : Cue, pan : Float32
+      record Pitch, cue : Cue, pitch : Float32
+      record Volume, channel : Channel, gain : Float32
+      record Send, block : Proc(Engine, Nil)
+    end
+
+    # A command for the mixer thread, applied by `Engine#apply`.
+    alias Command = Op::Play | Op::PlayAt | Op::Place | Op::Listeners | Op::ListenerAt | Op::Stream | Op::Stop |
+                    Op::Gain | Op::Pan | Op::Pitch | Op::Volume | Op::Send
+
+    @pending = [] of Command
+    @next_cue = 0_u64
+    # Playback statistics from the device, when one is open.
+    getter stats : PlaybackStats? = nil
+    # Mixer sample clock as of the last `Audio` phase.
+    getter sample_clock = 0_u64
+    # Reports whether a hardware device is playing.
+    getter? device_running = false
+    # Output sample rate.
+    getter sample_rate : Int32
+
+    # :nodoc:
+    def initialize(@sample_rate : Int32 = SAMPLE_RATE)
+    end
+
+    # Plays *sound* on *channel* and returns its cue. See `Mixer#play`.
+    #
+    # *delay* (seconds or a `Time::Span`) starts it that much later on the
+    # mixer's sample clock, counted from when the mixer receives the command.
+    def play(sound : Sound, channel : Channel = Channel::Effects, *, gain raw_gain : Number = 1_f32, pitch raw_pitch : Number = 1_f32,
+             pan raw_pan : Number = 0_f32, loop_frames : Tuple(Int32, Int32)? = nil, delay : Time::Span | Number = 0) : Cue
+      gain, pitch, pan = raw_gain.to_f32, raw_pitch.to_f32, raw_pan.to_f32
+      check_gain(gain)
+      check_pan(pan)
+      check_pitch(pitch)
+      cue = next_cue
+      @pending << Op::Play.new(cue, sound, channel, gain, pitch, pan, loop_frames, seconds(delay))
+      cue
+    end
+
+    # Plays *sound* at world-space *position*, placed relative to the
+    # listeners set with `#listeners=`, and returns its cue.
+    #
+    # Placement runs on the mixer thread with `SpatialMixer`'s squared
+    # falloff over *range* units: *gain* is scaled by the strongest
+    # listener's level and panned by their weighted direction. A cue that no
+    # listener hears, that finds no free voice, or that would exceed
+    # *voice_limit* voices playing at once, is skipped: it finishes at once
+    # with `CompletionKind::Skipped`. With *loop*, the whole sound loops and
+    # plays even while inaudible, so `#place` can bring it back.
+    #
+    # The voice keeps its position: when the listeners move, the mixer
+    # re-places it. Move the source itself with `#place`.
+    def play_at(sound : Sound, position : Position | Garnet::Math::Vec3, channel : Channel = Channel::Effects, *,
+                range : Number = 18.0, gain raw_gain : Number = 1_f32, pitch raw_pitch : Number = 1_f32,
+                delay : Time::Span | Number = 0, voice_limit : Int32? = nil, loop : Bool = false) : Cue
+      gain, pitch, range, position = raw_gain.to_f32, raw_pitch.to_f32, range.to_f64, Position.from(position)
+      check_gain(gain)
+      check_pitch(pitch)
+      check_place(position, range)
+      raise ArgumentError.new("Audio voice limit must be positive") if voice_limit && voice_limit < 1
+      cue = next_cue
+      @pending << Op::PlayAt.new(cue, sound, channel, position, range, gain, pitch, seconds(delay), voice_limit || Int32::MAX, loop)
+      cue
+    end
+
+    # Moves a cue started with `#play_at` to *position*, with a new *range*
+    # and *gain*.
+    def place(cue : Cue, position : Position | Garnet::Math::Vec3, *, range : Number = 18.0, gain raw_gain : Number = 1_f32) : Nil
+      gain, range, position = raw_gain.to_f32, range.to_f64, Position.from(position)
+      check_gain(gain)
+      check_place(position, range)
+      @pending << Op::Place.new(cue, position, range, gain)
+    end
+
+    # Replaces the listeners `#play_at` cues are placed for. Several
+    # listeners (split screen) mix by the loudest level. Without listeners,
+    # placed cues are inaudible.
+    #
+    # Queues one command per listener; it doesn't allocate.
+    def listeners=(listeners : Enumerable(Listener)) : Nil
+      @pending << Op::Listeners.new(listeners.size)
+      listeners.each { |listener| @pending << Op::ListenerAt.new(listener) }
+    end
+
+    # Streams the file at *path* on *channel* (music by default). See `Mixer#play_stream`.
+    def stream(path : Path | String, channel : Channel = Channel::Music, *, gain raw_gain : Number = 1_f32,
+               pan raw_pan : Number = 0_f32, loop : Bool = false) : Cue
+      gain, pan = raw_gain.to_f32, raw_pan.to_f32
+      check_gain(gain)
+      check_pan(pan)
+      cue = next_cue
+      @pending << Op::Stream.new(cue, path.to_s, channel, gain, pan, loop)
+      cue
+    end
+
+    # Stops *cue* if it is still playing. Emits `CueFinished` with `Stopped`.
+    def stop(cue : Cue) : Nil
+      @pending << Op::Stop.new(cue)
+    end
+
+    # Changes the gain of a playing cue.
+    def gain(cue : Cue, gain raw_gain : Number) : Nil
+      gain = raw_gain.to_f32
+      check_gain(gain)
+      @pending << Op::Gain.new(cue, gain)
+    end
+
+    # Changes the pan of a playing cue.
+    def pan(cue : Cue, pan raw_pan : Number) : Nil
+      pan = raw_pan.to_f32
+      check_pan(pan)
+      @pending << Op::Pan.new(cue, pan)
+    end
+
+    # Changes the pitch of a playing in-memory cue.
+    def pitch(cue : Cue, pitch raw_pitch : Number) : Nil
+      pitch = raw_pitch.to_f32
+      check_pitch(pitch)
+      @pending << Op::Pitch.new(cue, pitch)
+    end
+
+    # Sets the gain of *channel*.
+    def volume(channel : Channel, gain raw_gain : Number) : Nil
+      gain = raw_gain.to_f32
+      check_gain(gain)
+      @pending << Op::Volume.new(channel, gain)
+    end
+
+    # Runs *block* with the mixer thread's `Engine`, for operations this
+    # interface doesn't cover. The block must not touch the world.
+    #
+    # The engine reaches the channel buses (`engine.bus(Channel::Effects)`),
+    # the `SpatialMixer` and the `Mixer`, and forwards other `Mixer` methods,
+    # so `send { |mixer| mixer.gain(voice, 0.5) }` keeps working.
+    def send(&block : Engine ->) : Nil
+      @pending << Op::Send.new(block)
+    end
+
+    # :nodoc:
+    def take(into : Array(Command)) : Nil
+      into.concat(@pending)
+      @pending.clear
+    end
+
+    # :nodoc:
+    def report(@stats : PlaybackStats?, @sample_clock : UInt64, @device_running : Bool) : Nil
+    end
+
+    private def next_cue : Cue
+      @next_cue += 1
+      Cue.new(@next_cue)
+    end
+
+    private def check_gain(gain : Float32) : Nil
+      raise ArgumentError.new("Audio gain must be within [0, 1]") unless (0_f32..1_f32).includes?(gain)
+    end
+
+    private def check_pan(pan : Float32) : Nil
+      raise ArgumentError.new("Audio pan must be within [-1, 1]") unless (-1_f32..1_f32).includes?(pan)
+    end
+
+    private def check_pitch(pitch : Float32) : Nil
+      raise ArgumentError.new("Audio pitch must be positive and finite") unless pitch.finite? && pitch > 0
+    end
+
+    private def check_place(position : Position, range : Float64) : Nil
+      raise ArgumentError.new("Expected a finite position and positive range") unless position.finite? && range.finite? && range > 0
+    end
+
+    private def seconds(delay : Time::Span | Number) : Float64
+      seconds = delay.is_a?(Time::Span) ? delay.total_seconds : delay.to_f64
+      raise ArgumentError.new("Audio delay must be finite and nonnegative") unless seconds.finite? && seconds >= 0
+      seconds
+    end
+  end
+
+  # Mixer-thread state: the `Mixer`, its channel buses, the `SpatialMixer`
+  # that places `Output#play_at` cues, and the cue map.
+  #
+  # Only the thread that created it may use it. `Output#send` blocks
+  # receive it; methods it doesn't define go to the `Mixer`.
+  class Engine
+    private record Placement, position : Position, range : Float64, gain : Float32
+
+    # The mixer, owned by the mixer thread.
+    getter mixer : Mixer
+    # Places `Output#play_at` cues for the listeners from `Output#listeners=`.
+    getter spatial : SpatialMixer
+    @buses = {} of Channel => Bus
+    @voices = {} of UInt64 => Voice
+    @cues = {} of Voice => Cue
+    @placements = {} of UInt64 => Placement
+    @finished = [] of CueFinished | OutputError
+    # Listeners arriving through `Op::Listeners` and `Op::ListenerAt`.
+    @incoming = [] of Listener
+    @expected = 0
+
+    forward_missing_to @mixer
+
+    def initialize(sample_rate : Int32)
+      @mixer = Mixer.new(sample_rate)
+      @spatial = SpatialMixer.new(@mixer)
+      @buses[Channel::Master] = @mixer.master
+      Channel.each { |channel| @buses[channel] = @mixer.bus unless channel.master? }
+    end
+
+    # Returns the bus for *channel*.
+    def bus(channel : Channel) : Bus
+      @buses[channel]
+    end
+
+    # Creates a bus, like `Mixer#bus`.
+    def bus(parent : Bus = @mixer.master, gain : Number = 1_f32) : Bus
+      @mixer.bus(parent, gain)
+    end
+
+    # Returns the live voice for *cue*, or `nil` once it has finished.
+    def voice(cue : Cue) : Voice?
+      @voices[cue.id]?
+    end
+
+    # Returns the current listeners.
+    def listeners : Array(Listener)
+      @spatial.listeners
+    end
+
+    # :nodoc:
+    def play_cue(cue : Cue, sound : Sound, channel : Channel, gain : Float32, pitch : Float32, pan : Float32,
+                 loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0) : Nil
+      track(cue) { @mixer.play(sound, bus(channel), gain, pitch, pan, at: start(delay), loop_frames: loop_frames) }
+    end
+
+    # :nodoc:
+    def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool) : Nil
+      track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop) }
+    end
+
+    # Applies one `Output` command. A failure becomes an `OutputError` (or a
+    # failed `CueFinished`) returned by the next `#drain`.
+    def apply(command : Output::Command) : Nil
+      case command
+      in Output::Op::Play
+        play_cue(command.cue, command.sound, command.channel, command.gain, command.pitch, command.pan, command.loop_frames, command.delay)
+      in Output::Op::PlayAt     then play_at(command)
+      in Output::Op::Place      then place(command.cue, Placement.new(command.position, command.range, command.gain))
+      in Output::Op::Listeners  then expect_listeners(command.count)
+      in Output::Op::ListenerAt then add_listener(command.listener)
+      in Output::Op::Stream
+        stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping)
+      in Output::Op::Stop   then voice(command.cue).try { |voice| @mixer.stop(voice) }
+      in Output::Op::Gain   then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
+      in Output::Op::Pan    then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }
+      in Output::Op::Pitch  then voice(command.cue).try { |voice| @mixer.pitch(voice, command.pitch) }
+      in Output::Op::Volume then @mixer.gain(bus(command.channel), command.gain)
+      in Output::Op::Send   then command.block.call(self)
+      end
+    rescue ex
+      @finished << OutputError.new(ex.message || ex.class.name)
+    end
+
+    # :nodoc:
+    def run(commands : Array(Output::Command)) : Nil
+      commands.each { |command| apply(command) }
+      commands.clear
+    end
+
+    # :nodoc:
+    # Moves completions and errors into *into*, freeing voice capacity.
+    def drain(into : Array(CueFinished | OutputError)) : Nil
+      into.concat(@finished)
+      @finished.clear
+      @mixer.drain_events do |completion|
+        if cue = @cues.delete(completion.voice)
+          @voices.delete(cue.id)
+          @placements.delete(cue.id)
+          into << CueFinished.new(cue, completion.kind, completion.error)
+        end
+      end
+    end
+
+    # :nodoc:
+    def close : Nil
+      @mixer.close
+    end
+
+    private def play_at(command : Output::Op::PlayAt) : Nil
+      cue = command.cue
+      level, pan = @spatial.mix_at(command.position, command.range)
+      if (level.zero? && !command.looping) || @mixer.voice_count >= command.voice_limit || !@mixer.voice_available?
+        @finished << CueFinished.new(cue, :skipped)
+        return
+      end
+      loop_frames = command.looping ? {0, command.sound.frames} : nil
+      track(cue) do
+        @mixer.play(command.sound, bus(command.channel), command.gain * level, command.pitch, pan,
+          at: start(command.delay), loop_frames: loop_frames)
+      end
+      @placements[cue.id] = Placement.new(command.position, command.range, command.gain) if @voices.has_key?(cue.id)
+    end
+
+    private def place(cue : Cue, placement : Placement) : Nil
+      voice = voice(cue) || return
+      @placements[cue.id] = placement
+      apply_placement(voice, placement)
+    end
+
+    private def apply_placement(voice : Voice, placement : Placement) : Nil
+      level, pan = @spatial.mix_at(placement.position, placement.range)
+      @mixer.gain(voice, placement.gain * level)
+      @mixer.pan(voice, pan)
+    end
+
+    private def expect_listeners(count : Int32) : Nil
+      @incoming.clear
+      @expected = count
+      commit_listeners if count == 0
+    end
+
+    private def add_listener(listener : Listener) : Nil
+      @incoming << listener
+      commit_listeners if @incoming.size == @expected
+    end
+
+    # Installs the received listeners and re-places every placed voice if
+    # they changed.
+    private def commit_listeners : Nil
+      return if @incoming == @spatial.listeners
+      @spatial.listeners = @incoming
+      @placements.each do |id, placement|
+        if voice = @voices[id]?
+          apply_placement(voice, placement)
+        end
+      end
+    end
+
+    private def start(delay : Float64) : UInt64
+      @mixer.sample_clock + (delay * @mixer.sample_rate).round.to_u64
+    end
+
+    private def track(cue : Cue, &) : Nil
+      voice = yield
+      @voices[cue.id] = voice
+      @cues[voice] = cue
+    rescue ex
+      @finished << CueFinished.new(cue, :failed, ex.message)
+    end
+  end
+
+  # A device-less `Output` for tests and offline rendering: commands run
+  # and samples render only when `#render` is called, on the calling thread.
+  #
+  # ```
+  # headless = Garnet::Audio::Headless.new
+  # headless.output.play(chime)
+  # samples = headless.render(480) # 480 stereo frames, interleaved L/R
+  # headless.events                # => [CueFinished] once the chime ends
+  # ```
+  #
+  # `Audio::Plugin.new(device: false)` mixes through one of these; reach it
+  # with `Plugin#headless` to inspect what each `Audio` phase rendered.
+  class Headless
+    # The command interface; queue commands on it, then `#render`.
+    getter output : Output
+    # The mixer-side state, for inspection.
+    getter engine : Engine
+    # When true, `#render` appends every block to `#recorded`.
+    property? recording = false
+    # Every sample rendered while `#recording?`, interleaved stereo.
+    getter recorded = [] of Float32
+    @commands = [] of Output::Command
+    @events = [] of CueFinished | OutputError
+    @block = Slice(Float32).new(0)
+    @size = 0
+
+    def initialize(@output : Output = Output.new)
+      @engine = Engine.new(@output.sample_rate)
+    end
+
+    # Runs the commands queued on `#output`, renders *frames* stereo frames
+    # and returns them (interleaved, valid until the next render).
+    def render(frames : Int32) : Slice(Float32)
+      @output.take(@commands)
+      advance(@commands, frames)
+    end
+
+    # Renders *duration* of audio, rounded to whole frames.
+    def render(duration : Time::Span) : Slice(Float32)
+      render((duration.total_seconds * @output.sample_rate).round.to_i)
+    end
+
+    # The block the last render returned.
+    def last : Slice(Float32)
+      @block[0, @size]
+    end
+
+    # Returns and clears the completions and errors since the last call.
+    def events : Array(CueFinished | OutputError)
+      @engine.drain(@events)
+      events = @events.dup
+      @events.clear
+      events
+    end
+
+    # :nodoc:
+    def advance(commands : Array(Output::Command), frames : Int32) : Slice(Float32)
+      raise ArgumentError.new("Cannot render a negative number of frames") if frames < 0
+      @engine.run(commands)
+      @block = Slice(Float32).new(frames * 2) if @block.size < frames * 2
+      @size = frames * 2
+      block = @block[0, @size]
+      @engine.mixer.render(block) if frames > 0
+      @recorded.concat(block) if @recording
+      @output.report(nil, @engine.mixer.sample_clock, false)
+      block
+    end
+
+    # :nodoc:
+    def drain(into : Array(CueFinished | OutputError)) : Nil
+      into.concat(@events)
+      @events.clear
+      @engine.drain(into)
+    end
+
+    # Releases the mixer's decoders.
+    def close : Nil
+      @engine.close
+    end
+  end
+
+  # Installs engine-managed audio: an `Output` resource for gameplay and a
+  # mixer that is pumped independently of the frame loop.
+  #
+  # ## Threads
+  #
+  # - World thread: systems call `Output` methods, which only record plain
+  #   command values. The `audio.output` system (`Audio` phase) pushes the
+  #   frame's commands onto a lock-free `Garnet::CommandQueue` for the mixer
+  #   thread and drains a second one carrying `CueFinished` and `OutputError`
+  #   events back. Neither direction allocates per command in steady state.
+  #   A burst larger than the queue (1024 commands within one mixer tick)
+  #   carries over to the next frame, still in order.
+  # - Mixer thread (`device: true`, the default): a dedicated thread creates
+  #   and exclusively owns the `Mixer` and the `Device`. It runs commands,
+  #   keeps the device queue *latency* deep, renders, drains completions and
+  #   starts or stops the device. A slow or paused frame never starves the
+  #   device; only a stall longer than *latency* on the mixer thread can.
+  #   Every tick, and once more on shutdown, it also runs the native releases
+  #   that GC finalizers deferred to it (`Garnet::ReleaseQueue.drain_current`).
+  # - Host events arrive through `Lifecycle#subscribe` as soon as the driver
+  #   sees them: `Suspend` and `AudioInterrupted` stop the device,
+  #   `Resume` and `AudioRestored` restart it, `Close` shuts the thread down.
+  #
+  # With `device: false` (or `GARNET_AUDIO=off`), the mixer lives on the world
+  # thread and renders exactly one frame's worth of samples in the `Audio`
+  # phase, so headless tests and captures are deterministic. If the device
+  # cannot open, the mixer thread keeps the clock running in real time and
+  # emits an `OutputError`.
+  class Plugin
+    include Garnet::Plugin
+
+    # Resource for gameplay.
+    getter output : Output
+    @device : Bool
+    @backend : Backend? = nil
+    @commands = [] of Output::Command
+    @events = [] of CueFinished | OutputError
+
+    # *latency* is the device queue depth the mixer thread maintains, and
+    # *period* how often it wakes to refill.
+    def initialize(*, device : Bool? = nil, @sample_rate : Int32 = SAMPLE_RATE,
+                   @latency : Time::Span = 64.milliseconds, @period : Time::Span = 5.milliseconds)
+      Audio.check_rate(@sample_rate)
+      @device = device.nil? ? ENV["GARNET_AUDIO"]? != "off" : device
+      @output = Output.new(@sample_rate)
+    end
+
+    # Reports whether a mixer thread with a hardware device was requested.
+    def device? : Bool
+      @device
+    end
+
+    # The world-thread mixer of a `device: false` plugin, once built: use
+    # it in tests to inspect rendered samples (`Headless#last`,
+    # `Headless#recording=`). `nil` with a device.
+    def headless : Headless?
+      @backend.as?(Inline).try &.headless
+    end
+
+    # Switches this plugin to deterministic world-thread mixing (closing any
+    # hardware device thread) and returns its `Headless` mixer, if built.
+    # Safe to call before or after `#build`, so offline video capture works
+    # regardless of plugin registration order.
+    def use_headless! : Headless?
+      if existing = headless
+        return existing
+      end
+      @device = false
+      if backend = @backend
+        suspended = backend.suspended?
+        interrupted = backend.interrupted?
+        backend.close
+        inline = Inline.new(@output)
+        inline.sync_state(suspended, interrupted)
+        @backend = inline
+        inline.headless
+      else
+        nil
+      end
+    end
+
+    def build(world : World) : Nil
+      world.add_resource(@output)
+      @device = false if world.resource?(OfflineCapture)
+      @backend = @device ? Threaded.new(@sample_rate, @latency, @period) : Inline.new(@output)
+      world.resource(Lifecycle) { Lifecycle.new }.subscribe(world) { |event| @backend.try &.host(event) }
+      world.schedule.add(:audio, name: "audio.output") do |w, seconds|
+        backend = @backend || next
+        @output.take(@commands)
+        backend.submit(@commands, seconds)
+        backend.collect(@events)
+        @events.each do |event|
+          case event
+          in CueFinished then w.emit(event)
+          in OutputError then w.emit(event)
+          end
+        end
+        @events.clear
+        @output.report(backend.stats, backend.sample_clock, backend.device_running?)
+      end
+    end
+
+    def close(world : World) : Nil
+      @backend.try &.close
+      @backend = nil
+      world.remove_resource(Output) if world.resource?(Output).same?(@output)
+    end
+
+    # :nodoc:
+    abstract class Backend
+      getter stats : PlaybackStats? = nil
+      getter sample_clock = 0_u64
+      getter? device_running = false
+      @suspended = false
+      @interrupted = false
+
+      def host(event : HostEvent) : Nil
+        return close if event.close?
+        update do
+          case event
+          when .suspend?           then @suspended = true
+          when .resume?            then @suspended = false
+          when .audio_interrupted? then @interrupted = true
+          when .audio_restored?    then @interrupted = false
+          end
+        end
+      end
+
+      def running? : Bool
+        !@suspended && !@interrupted
+      end
+
+      def suspended? : Bool
+        @suspended
+      end
+
+      def interrupted? : Bool
+        @interrupted
+      end
+
+      def sync_state(suspended : Bool, interrupted : Bool) : Nil
+        update do
+          @suspended = suspended
+          @interrupted = interrupted
+        end
+      end
+
+      abstract def submit(commands : Array(Output::Command), seconds : Float32) : Nil
+      abstract def collect(into : Array(CueFinished | OutputError)) : Nil
+      abstract def close : Nil
+
+      protected def update(&) : Nil
+        yield
+      end
+    end
+
+    # Mixes on the world thread, one frame of samples per `Audio` phase.
+    private class Inline < Backend
+      getter headless : Headless?
+      @remainder = 0_f64
+
+      def initialize(output : Output)
+        @sample_rate = output.sample_rate
+        @headless = Headless.new(output)
+      end
+
+      def submit(commands : Array(Output::Command), seconds : Float32) : Nil
+        headless = @headless || return commands.clear
+        frames = 0
+        if running?
+          @remainder += seconds.to_f64 * @sample_rate
+          frames = (@remainder + 1e-3).floor.to_i # absorb Float32 delta rounding
+          @remainder -= frames
+        end
+        headless.advance(commands, {frames, 0}.max)
+        @sample_clock = headless.engine.mixer.sample_clock
+      end
+
+      def collect(into : Array(CueFinished | OutputError)) : Nil
+        @headless.try &.drain(into)
+      end
+
+      def close : Nil
+        @headless.try &.close
+        @headless = nil
+      end
+    end
+
+    # Mixes and pumps the device on a dedicated thread.
+    #
+    # Commands and completions cross threads through two lock-free SPSC
+    # `Garnet::CommandQueue`s: the World thread is the only producer of
+    # `@commands` and the mixer thread the only producer of `@completions`.
+    # `@lock` guards only the wake-up, host state and statistics, never the
+    # data path, and nothing allocates while holding it.
+    private class Threaded < Backend
+      COMMAND_CAPACITY    = 1024
+      COMPLETION_CAPACITY =  512
+
+      @lock = Thread::Mutex.new
+      @wake = Thread::ConditionVariable.new
+      @commands = CommandQueue(Output::Command).new(COMMAND_CAPACITY)
+      @completions = CommandQueue(CueFinished | OutputError).new(COMPLETION_CAPACITY)
+      @closed = false
+      # Set by the mixer thread when it exits, so later commands are dropped.
+      @stopped = Atomic(Bool).new(false)
+      # Completions `@completions` had no room for; mixer thread only.
+      @overflow = [] of CueFinished | OutputError
+      @thread : Thread?
+      @shared_stats : PlaybackStats? = nil
+      @shared_clock = 0_u64
+      @shared_running = false
+      @target : Int32
+
+      def initialize(@sample_rate : Int32, latency : Time::Span, @period : Time::Span)
+        @target = (latency.total_seconds * @sample_rate).ceil.to_i32.clamp(256, 32_768)
+        @thread = Thread.new("garnet-audio") { work }
+      end
+
+      # Pushes as many *commands* as fit and keeps the rest, in order, for the
+      # next frame. Only a burst over `COMMAND_CAPACITY` within one mixer tick
+      # is deferred; nothing is dropped while the mixer thread runs.
+      def submit(commands : Array(Output::Command), seconds : Float32) : Nil
+        return commands.clear if @closed || @stopped.get(:acquire)
+        return if commands.empty?
+        sent = 0
+        commands.each do |command|
+          break unless @commands.try_push(command)
+          sent += 1
+        end
+        if sent == commands.size
+          commands.clear
+        elsif sent > 0
+          commands.delete_at(0, sent)
+        end
+        # The mixer thread checks the queue under this lock before sleeping,
+        # so taking it here cannot lose the wake-up.
+        @lock.synchronize { @wake.signal } if sent > 0
+      end
+
+      def collect(into : Array(CueFinished | OutputError)) : Nil
+        @completions.drain { |event| into << event }
+        @lock.synchronize do
+          @stats = @shared_stats
+          @sample_clock = @shared_clock
+          @device_running = @shared_running
+        end
+      end
+
+      protected def update(&) : Nil
+        @lock.synchronize do
+          yield
+          @wake.signal
+        end
+      end
+
+      def close : Nil
+        thread = @thread || return
+        @thread = nil
+        @lock.synchronize do
+          @closed = true
+          @wake.signal
+        end
+        thread.join
+      end
+
+      private def work : Nil
+        owned = nil.as(Engine?)
+        device = nil.as(Device?)
+        owned = engine = Engine.new(@sample_rate)
+        begin
+          device = Device.new(@sample_rate, {4096, @target * 2}.max.clamp(256, 65_536))
+        rescue ex : Error
+          @overflow << OutputError.new("Audio device unavailable: #{ex.message}")
+        end
+        scratch = Slice(Float32).new(1024)
+        started = false
+        last = Time.instant
+        loop do
+          # Native releases that GC finalizers deferred to this thread.
+          ReleaseQueue.drain_current
+          want = false
+          closed = false
+          @lock.synchronize do
+            want = running?
+            closed = @closed
+          end
+          break if closed
+          @commands.drain { |command| engine.apply(command) }
+          now = Time.instant
+          if output = device
+            if want && !started
+              output.pump(engine.mixer, @target)
+              output.start
+              started = true
+            elsif !want && started
+              output.stop
+              started = false
+            end
+            output.pump(engine.mixer, @target) if started
+          elsif want
+            # No device: keep the clock and completions moving in real time.
+            frames = ((now - last).total_seconds * @sample_rate).to_i
+            while frames > 0
+              count = {frames, scratch.size // 2}.min
+              engine.mixer.render(scratch[0, count * 2])
+              frames -= count
+            end
+          end
+          last = now
+          engine.drain(@overflow)
+          publish
+          stats = device.try(&.stats)
+          @lock.synchronize do
+            @shared_stats = stats
+            @shared_clock = engine.mixer.sample_clock
+            @shared_running = started
+            @wake.wait(@lock, @period) { } if !@closed && @commands.empty?
+          end
+        end
+      rescue ex
+        @overflow << OutputError.new("Audio thread stopped: #{ex.message}")
+        publish
+      ensure
+        @stopped.set(true, :release)
+        begin
+          device.try &.close
+        ensure
+          begin
+            owned.try &.close
+          ensure
+            ReleaseQueue.drain_current
+          end
+        end
+      end
+
+      # Pushes overflowed completions in order, keeping any that still don't fit.
+      private def publish : Nil
+        pending = @overflow
+        return if pending.empty?
+        sent = 0
+        pending.each do |event|
+          break unless @completions.try_push(event)
+          sent += 1
+        end
+        if sent == pending.size
+          pending.clear
+        elsif sent > 0
+          pending.delete_at(0, sent)
+        end
+      end
+    end
+  end
+end
