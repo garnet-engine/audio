@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake
+
+      - name: Configure access to private garnet-engine shards
+        env:
+          GARNET_SHARDS_TOKEN: ${{ secrets.GARNET_SHARDS_TOKEN }}
+        run: |
+          if [ -n "${GARNET_SHARDS_TOKEN:-}" ]; then
+            git config --global url."https://x-access-token:${GARNET_SHARDS_TOKEN}@github.com/garnet-engine/".insteadOf "https://github.com/garnet-engine/"
+          fi
+
+      - name: Install shards
+        run: shards install
+
+      - name: Build native library
+        run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel 6
+
+      - name: Run specs
+        run: crystal spec

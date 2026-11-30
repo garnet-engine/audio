@@ -7,12 +7,16 @@ scripts:
 dependencies:
   # Only `garnet-audio/plugin` needs the runtime (and through it the ECS).
   garnet-runtime:
-    path: ../runtime
+    github: garnet-engine/runtime
+    branch: main
   garnet-content:
-    path: ../content
+    github: garnet-engine/content
+    branch: main
   garnet-math:
-    path: ../math
+    github: garnet-engine/math
+    branch: main
   # `Garnet::ReleaseQueue` (finalizers defer native releases to the owner
   # thread) and `Garnet::CommandQueue` (plugin <-> mixer thread).
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
