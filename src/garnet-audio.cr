@@ -14,7 +14,13 @@ require "garnet-jobs/release_queue"
   @[Link("pthread")]
   @[Link("m")]
 {% end %}
-@[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-audio.a")]
+{% if flag?(:win32) %}
+  # miniaudio loads its Windows backends (WASAPI, DirectSound, WinMM) and
+  # ole32 at run time, so the archive needs no import libraries.
+  @[Link(ldflags: "\"#{__DIR__}/../native/build/garnet-audio.lib\"")]
+{% else %}
+  @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-audio.a")]
+{% end %}
 lib GarnetMiniaudio
   fun decoder_open = ga_decoder_open(bytes : UInt8*, size : LibC::SizeT, rate : UInt32, result : Int32*) : Void*
   fun decoder_open_file = ga_decoder_open_file(path : UInt8*, rate : UInt32, result : Int32*) : Void*
