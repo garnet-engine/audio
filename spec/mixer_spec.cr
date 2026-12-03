@@ -118,3 +118,35 @@ end
 it "roots audio errors in Garnet::Error" do
   Audio::Error.new.should be_a(Garnet::Error)
 end
+
+describe "Kino PCM decoding integration (all audio formats)" do
+  it "decodes and streams all Kino audio formats over IO into Garnet::Audio::Sound and Mixer" do
+    samples = Slice(Float32).new(9600) do |idx|
+      (Math.sin(2.0 * Math::PI * 440.0 * (idx // 2) / 48_000.0) * 0.5).to_f32
+    end
+
+    [
+      Kino::Audio::Format::WAV,
+      Kino::Audio::Format::AIFF,
+      Kino::Audio::Format::CAF,
+      Kino::Audio::Format::FLAC,
+      Kino::Audio::Format::MP3,
+      Kino::Audio::Format::OggVorbis,
+      Kino::Audio::Format::OggOpus,
+      Kino::Audio::Format::AAC,
+      Kino::Audio::Format::MP4,
+    ].each do |fmt|
+      encoded = Kino::Audio.encode(fmt, samples, sample_rate: 48_000, channels: 2)
+      sound = Audio::Sound.decode(IO::Memory.new(encoded, writeable: false))
+      sound.frames.should be >= 4000
+
+      mixer = Audio::Mixer.new
+      voice = mixer.play_stream(IO::Memory.new(encoded, writeable: false), loop: false, buffer_frames: 512)
+      out_pcm = Slice(Float32).new(9600)
+      mixer.render(out_pcm)
+      out_pcm.any? { |sample| sample.abs > 0.05_f32 }.should be_true
+      mixer.stop(voice)
+      mixer.close
+    end
+  end
+end

@@ -84,35 +84,69 @@ module Garnet::Audio
       getter bus : Int32, start : UInt64, error : String?
       property gain : Float32, pan : Float32
       property ramp : GainRamp? = nil
-      @decoder : Void* = Pointer(Void).null
-      # The mixer owner: decoders are only touched on that thread.
+      @decoder : Kino::Audio::Decoder? = nil
+      @owned_io : IO? = nil
+      # The mixer owner: stream decoders are only touched on that thread.
       @owner = Thread.current
       @buffer : Slice(Float32)
       @count = 0
       @cursor = 0
+
+      def initialize(io : IO, rate : Int32, @bus, @start, @gain, @pan, @loop : Bool, buffer_frames : Int32, owns_io : Bool = false)
+        raise ArgumentError.new("Invalid streaming buffer size") unless (1..65_536).includes?(buffer_frames)
+        @buffer = Slice(Float32).new(buffer_frames * 2)
+        @owned_io = owns_io ? io : nil
+        begin
+          @decoder = Kino::Audio::Decoder.new(io, sample_rate: rate, channels: 2)
+        rescue ex : Kino::Audio::Error | IO::Error
+          io.close if owns_io
+          @owned_io = nil
+          raise Error.new("Could not open audio stream: #{ex.message}")
+        end
+      end
 
       def initialize(path : String, rate : Int32, @bus, @start, @gain, @pan, @loop : Bool, buffer_frames : Int32)
         unless (1..65_536).includes?(buffer_frames) && !path.includes?('\0')
           raise ArgumentError.new("Invalid streaming path or buffer size")
         end
         @buffer = Slice(Float32).new(buffer_frames * 2)
-        @decoder = GarnetMiniaudio.decoder_open_file(path, rate.to_u32, out status)
-        raise Error.new("Could not open audio stream (#{status}): #{path}") if @decoder.null?
+        file = begin
+          File.open(path, "rb")
+        rescue ex : IO::Error
+          raise Error.new("Could not open audio stream: #{path} (#{ex.message})")
+        end
+        @owned_io = file
+        begin
+          @decoder = Kino::Audio::Decoder.new(file, sample_rate: rate, channels: 2)
+        rescue ex : Kino::Audio::Error | IO::Error
+          file.close
+          @owned_io = nil
+          raise Error.new("Could not open audio stream: #{path} (#{ex.message})")
+        end
       end
 
-      # Decodes from an in-memory copy of *encoded*.
+      # Decodes from an in-memory copy of *encoded* via `Kino::Audio::Decoder`.
       def initialize(encoded : Bytes, rate : Int32, @bus, @start, @gain, @pan, @loop : Bool, buffer_frames : Int32)
         raise ArgumentError.new("Invalid streaming buffer size") unless (1..65_536).includes?(buffer_frames)
         @buffer = Slice(Float32).new(buffer_frames * 2)
-        @decoder = GarnetMiniaudio.decoder_open(encoded.to_unsafe, LibC::SizeT.new(encoded.size), rate.to_u32, out status)
-        raise Error.new("Could not open audio stream (#{status})") if @decoder.null?
+        mem = IO::Memory.new(encoded.dup, writeable: false)
+        @owned_io = mem
+        begin
+          @decoder = Kino::Audio::Decoder.new(mem, sample_rate: rate, channels: 2)
+        rescue ex : Kino::Audio::Error | IO::Error
+          mem.close
+          @owned_io = nil
+          raise Error.new("Could not open audio stream: #{ex.message}")
+        end
       end
 
       def seek(frame : Int32) : Nil
         raise ArgumentError.new("Negative audio seek") if frame < 0
-        status = GarnetMiniaudio.decoder_seek(@decoder, frame.to_u64)
-        raise Error.new("Could not seek audio stream (#{status})") unless status == 0
+        dec = @decoder || raise Error.new("Audio stream is closed")
+        dec.seek(frame.to_i64)
         @count = @cursor = 0
+      rescue ex : Kino::Audio::Error | IO::Error
+        raise Error.new("Could not seek audio stream: #{ex.message}")
       end
 
       def mix(output : Slice(Float32), first : Int32, frames : Int32, left : Float32, right : Float32) : Int32?
@@ -144,24 +178,31 @@ module Garnet::Audio
       end
 
       def close : Nil
-        decoder, @decoder = @decoder, Pointer(Void).null
-        GarnetMiniaudio.decoder_close(decoder) unless decoder.null?
+        @decoder = nil
+        if io = @owned_io
+          @owned_io = nil
+          io.close unless io.closed?
+        end
       end
 
-      # Leak backstop for a mixer dropped without `Mixer#close`: defers the
-      # decoder close to the mixer owner thread, capturing only the pointer.
+      # Leak backstop for a mixer dropped without `Mixer#close`: defers closing
+      # any owned stream resource to the mixer owner thread.
       def finalize
-        decoder = @decoder
-        return if decoder.null?
-        @decoder = Pointer(Void).null
-        Garnet::ReleaseQueue.for(@owner).enqueue { GarnetMiniaudio.decoder_close(decoder) }
+        return if @decoder.nil? && @owned_io.nil?
+        @decoder = nil
+        io = @owned_io
+        @owned_io = nil
+        Garnet::ReleaseQueue.for(@owner).enqueue do
+          io.close if io && !io.closed?
+        end
       end
 
       private def fill : Nil
-        status = GarnetMiniaudio.decoder_read(@decoder, @buffer.to_unsafe, (@buffer.size // 2).to_u32, out count)
-        raise Error.new("Could not read audio stream (#{status})") unless status == 0
-        @count = count.to_i
+        dec = @decoder || raise Error.new("Audio stream is closed")
+        @count = dec.read(@buffer)
         @cursor = 0
+      rescue ex : Kino::Audio::Error | IO::Error
+        raise Error.new("Could not read audio stream: #{ex.message}")
       end
     end
 
@@ -242,6 +283,20 @@ module Garnet::Audio
     # music = Garnet::Content::FileSource.new("theme.flac")
     # mixer.play_stream(music, bus: music_bus, loop: true)
     # ```
+    # Streams encoded audio (WAV, FLAC, or MP3) directly from any Crystal `IO` via `Kino::Audio::Decoder`.
+    def play_stream(io : IO, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
+                    at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096) : Voice
+      gain, pan = gain.to_f32, pan.to_f32
+      check_owner
+      check_bus(bus)
+      check_gain(gain)
+      check_pan(pan)
+      raise ArgumentError.new("A voice start must be at or after the mixer clock") if at < sample_clock
+      voice = reserve_voice
+      @voices[voice] = Streaming.new(io, sample_rate, bus.index, at, gain, pan, loop, buffer_frames, owns_io: false)
+      voice
+    end
+
     def play_stream(source : Content::Source, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
                     at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096) : Voice
       gain, pan = gain.to_f32, pan.to_f32

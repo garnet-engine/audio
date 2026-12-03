@@ -1,10 +1,12 @@
 // The native playback callback consumes stereo PCM from a single-producer ring;
 // the capture callback produces interleaved Float32 PCM into another one.
+// Audio format decoding (-> raw PCM) is handled in pure Crystal by `kino`.
 //
 // The null backend is compiled in only so callers can ask for it explicitly
 // (headless specs, CI without audio hardware). `ga_backends` keeps it out of
 // the system backend list, so a machine without audio still fails to open a
 // device instead of silently playing into nothing.
+#define MA_NO_DECODING
 #define MA_NO_ENCODING
 #define MA_NO_ENGINE
 #define MA_NO_NODE_GRAPH
@@ -48,70 +50,6 @@ typedef struct {
     _Atomic uint64_t consumed;
     _Atomic uint64_t underrun;
 } ga_output;
-
-typedef struct {
-    ma_decoder decoder;
-    uint8_t bytes[];
-} ga_decoder;
-
-void *ga_decoder_open(const uint8_t *data, size_t size, uint32_t rate, int *result)
-{
-    if (!size || size > SIZE_MAX - sizeof(ga_decoder)) {
-        *result = MA_INVALID_ARGS;
-        return NULL;
-    }
-    ga_decoder *state = malloc(sizeof(*state) + size);
-    if (!state) {
-        *result = MA_OUT_OF_MEMORY;
-        return NULL;
-    }
-    memcpy(state->bytes, data, size);
-    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 2, rate);
-    *result = ma_decoder_init_memory(state->bytes, size, &config, &state->decoder);
-    if (*result != MA_SUCCESS) {
-        free(state);
-        return NULL;
-    }
-    return state;
-}
-
-void *ga_decoder_open_file(const char *path, uint32_t rate, int *result)
-{
-    ga_decoder *state = malloc(sizeof(*state));
-    if (!state) {
-        *result = MA_OUT_OF_MEMORY;
-        return NULL;
-    }
-    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 2, rate);
-    *result = ma_decoder_init_file(path, &config, &state->decoder);
-    if (*result != MA_SUCCESS) {
-        free(state);
-        return NULL;
-    }
-    return state;
-}
-
-int ga_decoder_seek(void *decoder, uint64_t frame)
-{
-    ga_decoder *state = decoder;
-    return ma_decoder_seek_to_pcm_frame(&state->decoder, frame);
-}
-
-int ga_decoder_read(void *decoder, float *samples, uint32_t frames, uint32_t *count)
-{
-    ga_decoder *state = decoder;
-    ma_uint64 decoded = 0;
-    ma_result result = ma_decoder_read_pcm_frames(&state->decoder, samples, frames, &decoded);
-    *count = (uint32_t)decoded;
-    return result == MA_AT_END ? MA_SUCCESS : result;
-}
-
-void ga_decoder_close(void *decoder)
-{
-    ga_decoder *state = decoder;
-    ma_decoder_uninit(&state->decoder);
-    free(state);
-}
 
 static void ga_callback(ma_device *device, void *output, const void *input, ma_uint32 frames)
 {

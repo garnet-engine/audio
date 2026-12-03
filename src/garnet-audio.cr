@@ -1,5 +1,6 @@
 require "garnet-content"
 require "garnet-jobs/release_queue"
+require "kino"
 
 {% if flag?(:darwin) %}
   @[Link(framework: "CoreFoundation")]
@@ -22,11 +23,6 @@ require "garnet-jobs/release_queue"
   @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-audio.a")]
 {% end %}
 lib GarnetMiniaudio
-  fun decoder_open = ga_decoder_open(bytes : UInt8*, size : LibC::SizeT, rate : UInt32, result : Int32*) : Void*
-  fun decoder_open_file = ga_decoder_open_file(path : UInt8*, rate : UInt32, result : Int32*) : Void*
-  fun decoder_seek = ga_decoder_seek(decoder : Void*, frame : UInt64) : Int32
-  fun decoder_read = ga_decoder_read(decoder : Void*, samples : Float32*, frames : UInt32, count : UInt32*) : Int32
-  fun decoder_close = ga_decoder_close(decoder : Void*)
   fun output_open = ga_output_open(rate : UInt32, capacity : UInt32, result : Int32*) : Void*
   fun output_start = ga_output_start(output : Void*) : Int32
   fun output_stop = ga_output_stop(output : Void*) : Int32
@@ -95,7 +91,7 @@ require "./garnet-audio/variation_bank"
 require "./garnet-audio/adaptive_music"
 
 Garnet::Content::Importer.register(
-  Garnet::Content::Importer.loader("sound", [".wav", ".flac", ".mp3"], Garnet::Audio::Sound))
+  Garnet::Content::Importer.loader("sound", [".wav", ".aiff", ".aif", ".caf", ".flac", ".mp3", ".ogg", ".opus", ".aac", ".m4a"], Garnet::Audio::Sound))
 Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("mixer", [".mixer.json"], Garnet::Audio::MixerConfig))
 Garnet::Content::Importer.register(

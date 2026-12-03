@@ -1,5 +1,6 @@
 module Garnet::Audio
-  # Stores an owned copy of interleaved stereo samples at a fixed rate in Hz.
+  # Stores an owned copy of raw interleaved stereo PCM samples at a fixed rate in Hz.
+  # Encoded audio streams (WAV, FLAC, MP3) are decoded to raw PCM by `Kino::Audio`.
   class Sound
     getter sample_rate : Int32
     @samples : Slice(Float32)
@@ -22,47 +23,30 @@ module Garnet::Audio
       Slice.new(@samples.to_unsafe, @samples.size, read_only: true)
     end
 
-    # Decode a short in-memory asset off the audio callback.
-    def self.decode(bytes : Bytes, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
+    # Decodes an encoded audio `IO` stream into bounded stereo PCM via `Kino::Audio`.
+    def self.decode(io : IO, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
       Audio.check_rate(sample_rate)
       unless max_frames > 0 && max_frames <= Int32::MAX // 2
         raise ArgumentError.new("Invalid audio decode frame limit")
       end
-      decoder = GarnetMiniaudio.decoder_open(bytes.to_unsafe, LibC::SizeT.new(bytes.size), sample_rate.to_u32, out result)
-      raise Error.new("Audio decoder could not open input (#{result})") if decoder.null?
-      begin
-        samples = [] of Float32
-        block = Slice(Float32).new(2048)
-        loop do
-          requested = {max_frames - samples.size // 2 + 1, 1024}.min
-          result = GarnetMiniaudio.decoder_read(decoder, block.to_unsafe, requested.to_u32, out frames)
-          raise Error.new("Audio decoding failed (#{result})") unless result == 0
-          break if frames == 0
-          if samples.size // 2 + frames.to_i > max_frames
-            raise Error.new("Audio exceeds the requested decode frame limit")
-          end
-          block[0, frames.to_i * 2].each do |sample|
-            raise Error.new("Decoded audio contains nonfinite samples") unless sample.finite?
-            samples << sample.clamp(-1_f32, 1_f32)
-          end
-        end
-        raise Error.new("Decoded audio is empty") if samples.empty?
-        Sound.new(Slice.new(samples.to_unsafe, samples.size), sample_rate)
-      ensure
-        GarnetMiniaudio.decoder_close(decoder)
-      end
+      pcm = Kino::Audio.decode(io, sample_rate: sample_rate, channels: 2, max_frames: max_frames)
+      Sound.new(pcm.samples, pcm.sample_rate)
+    rescue ex : Kino::Audio::Error
+      raise Error.new("Audio decoding failed: #{ex.message}")
     end
 
-    # Reads and decodes a short WAV, FLAC or MP3 asset from *source*.
-    #
-    # Reads the whole source, then decodes it like `.decode`. Use
-    # `Mixer#play_stream` for long music instead.
+    # Decodes an in-memory encoded asset (WAV, FLAC, or MP3) off the audio callback via `Kino::Audio`.
+    def self.decode(bytes : Bytes, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
+      decode(IO::Memory.new(bytes, writeable: false), sample_rate: sample_rate, max_frames: max_frames)
+    end
+
+    # Reads and decodes a short WAV, FLAC, or MP3 asset from *source* via `Kino::Audio`.
     #
     # ```
     # sound = Garnet::Audio::Sound.load(Garnet::Content::FileSource.new("chime.wav"))
     # ```
     def self.load(source : Content::Source, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
-      decode(source.open(&.getb_to_end), sample_rate, max_frames)
+      source.open { |io| decode(io, sample_rate: sample_rate, max_frames: max_frames) }
     end
 
     protected def sample(frame : Int32, channel : Int32) : Float32

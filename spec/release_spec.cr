@@ -24,7 +24,7 @@ end
 # Opens streamed voices (native decoders) on mixers that are then dropped
 # without `close`. Runs in a proc so no stack slot keeps them alive.
 private def drop_streams(source : Garnet::Content::Source, count = 64) : Nil
-  make = ->do
+  make = -> do
     count.times do
       mixer = Garnet::Audio::Mixer.new
       mixer.play_stream(source)
@@ -40,7 +40,7 @@ describe "native release" do
     Thread.new("collector") { 3.times { GC.collect } }.join
     queue = Garnet::ReleaseQueue.current
     queue.drain
-    make = ->do
+    make = -> do
       32.times do
         mixer = Garnet::Audio::Mixer.new
         mixer.play_stream(Garnet::Content::MemorySource.new(wav))
@@ -74,7 +74,7 @@ describe "native release" do
     queue = Garnet::ReleaseQueue.current
     queue.drain
     opened = Atomic(Int32).new(0)
-    make = ->do
+    make = -> do
       4.times do
         Garnet::Audio::Device.new(capacity: 1024)
         opened.add(1)

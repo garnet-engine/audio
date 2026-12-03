@@ -20,3 +20,7 @@ dependencies:
   garnet-jobs:
     github: garnet-engine/jobs
     branch: main
+  # Pure-Crystal audio codec decoding (WAV, FLAC, MP3 -> raw PCM).
+  kino:
+    github: garnet-engine/kino
+    branch: main
