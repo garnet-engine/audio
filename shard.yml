@@ -3,7 +3,7 @@ version: 0.1.0
 crystal: ">= 1.19.1"
 license: MIT
 scripts:
-  postinstall: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --config Release --parallel 6
+  postinstall: cmake -P native/build.cmake
 dependencies:
   # Only `garnet-audio/plugin` needs the runtime (and through it the ECS).
   garnet-runtime:

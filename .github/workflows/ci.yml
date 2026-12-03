@@ -69,7 +69,7 @@ jobs:
         run: shards install
 
       - name: Build native library
-        run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --config Release --parallel 6
+        run: cmake -P native/build.cmake
 
       - name: Run specs
         run: CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec
