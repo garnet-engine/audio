@@ -62,9 +62,19 @@ module Garnet::Audio
 end
 
 require "./garnet-audio/sound"
+require "./garnet-audio/dsp"
+require "./garnet-audio/mixer_config"
 require "./garnet-audio/mixer"
 require "./garnet-audio/device"
 require "./garnet-audio/spatial"
+require "./garnet-audio/variation_bank"
+require "./garnet-audio/adaptive_music"
 
 Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("sound", [".wav", ".flac", ".mp3"], Garnet::Audio::Sound))
+Garnet::Content::Importer.register(
+  Garnet::Content::Importer.loader("mixer", [".mixer.json"], Garnet::Audio::MixerConfig))
+Garnet::Content::Importer.register(
+  Garnet::Content::Importer.loader("sfxbank", [".sfxbank.json"], Garnet::Audio::SfxBank))
+Garnet::Content::Importer.register(
+  Garnet::Content::Importer.loader("music", [".music.json"], Garnet::Audio::AdaptiveMusic))

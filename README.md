@@ -150,3 +150,23 @@ thread keeps the clock running in real time and emits an `OutputError`.
 thread's state as of the last `Audio` phase. Use `Output#play_at` for
 spatial audio; a `SpatialMixer` of your own must live in `send` blocks, on
 the mixer thread.
+
+## DSP effects, snapshots, variation banks, and adaptive music
+
+- **Per-bus DSP insert racks & meters:** attach `BiquadFilter` (low-pass,
+  high-pass, band-pass, notch, peaking, shelves), `Compressor` / `Compressor.limiter`,
+  `DelayEffect`, or `ReverbEffect` to any bus via `mixer.add_effect(bus, effect)`.
+  Read per-bus peak and RMS levels after each block with `mixer.meter(bus)`.
+- **Mixer configs & snapshots (`.mixer.json`):** `MixerConfig` builds buses,
+  DSP insert racks, and named `MixerSnapshot`s applied with smooth timed gain
+  ramps via `mixer.apply_snapshot(snapshot, buses, 250.milliseconds)`.
+- **Doppler & occlusion:** `Audio.doppler_pitch(listener_pos, listener_vel, source_pos, source_vel)`
+  and `Audio.occlusion_params(occlusion)` compute radial Doppler pitch shift
+  and low-pass attenuation curves.
+- **Sound Variation Banks (`garnet-sfx-bank-v1`, `.sfxbank.json`):** `SfxBank`
+  and `SfxBankPlayer` play grouped variations with weighted no-repeat shuffle,
+  pitch/gain jitter, sample-clock cooldowns, voice limits, scripted sequences,
+  and parameter-switch triggers.
+- **Time-Synced Adaptive Music Stems (`garnet-adaptive-music-v1`, `.music.json`):**
+  `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
+  lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
