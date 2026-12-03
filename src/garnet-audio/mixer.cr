@@ -14,11 +14,54 @@ module Garnet::Audio
 
   # Single-owner mixer with an explicit output sample clock.
   class Mixer
+    private struct GainRamp
+      property start_frame : UInt64
+      property duration_frames : UInt64
+      property start_gain : Float32
+      property target_gain : Float32
+      property? equal_power : Bool
+
+      def initialize(@start_frame, @duration_frames, @start_gain, @target_gain, @equal_power = false)
+      end
+
+      def value_at(frame : UInt64) : Float32
+        return @start_gain if frame <= @start_frame
+        if @duration_frames == 0_u64 || frame >= @start_frame + @duration_frames
+          return @target_gain
+        end
+        t = (frame - @start_frame).to_f64 / @duration_frames.to_f64
+        if @equal_power
+          fade_out = ::Math.cos(t * ::Math::PI * 0.5)
+          fade_in = ::Math.sin(t * ::Math::PI * 0.5)
+          (@start_gain * fade_out + @target_gain * fade_in).to_f32
+        else
+          (@start_gain + (@target_gain - @start_gain) * t).to_f32
+        end
+      end
+
+      def finished?(frame : UInt64) : Bool
+        frame >= @start_frame + @duration_frames
+      end
+    end
+
     private class Group
       getter parent : Int32
       property gain : Float32
+      getter effects = [] of Effect
+      property meter : BusMeter = BusMeter.new
+      property ramp : GainRamp? = nil
+      property buffer : Slice(Float32) = Slice(Float32).empty
 
       def initialize(@parent, @gain)
+      end
+
+      def ensure_buffer(size : Int32) : Slice(Float32)
+        if @buffer.size < size
+          @buffer = Slice(Float32).new(size, 0_f32)
+        end
+        slice = @buffer[0, size]
+        slice.fill(0_f32)
+        slice
       end
     end
 
@@ -27,6 +70,7 @@ module Garnet::Audio
       getter loop_frames : Tuple(Int32, Int32)?
       property gain : Float32, pitch : Float32, pan : Float32
       property cursor = 0_f64
+      property ramp : GainRamp? = nil
 
       def initialize(@sound, @bus, @start, @gain, @pitch, @pan, @loop_frames)
       end
@@ -39,6 +83,7 @@ module Garnet::Audio
     private class Streaming
       getter bus : Int32, start : UInt64, error : String?
       property gain : Float32, pan : Float32
+      property ramp : GainRamp? = nil
       @decoder : Void* = Pointer(Void).null
       # The mixer owner: decoders are only touched on that thread.
       @owner = Thread.current
@@ -258,13 +303,99 @@ module Garnet::Audio
       check_owner
       check_bus(bus)
       check_gain(gain)
-      @buses[bus.index].gain = gain
+      group = @buses[bus.index]
+      group.gain = gain
+      group.ramp = nil
+    end
+
+    def gain(bus : Bus) : Float32
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].gain
+    end
+
+    # Smoothly ramps *bus*'s gain to *target* over *duration* starting at *start_frame*.
+    def ramp_bus_gain(bus : Bus, target : Number, duration : Time::Span, *,
+                      start_frame : UInt64 = @sample_clock, equal_power : Bool = false) : Nil
+      target_f = target.to_f32
+      check_owner
+      check_bus(bus)
+      check_gain(target_f)
+      raise ArgumentError.new("Ramp duration cannot be negative") if duration < Time::Span.zero
+      frames = (duration.total_seconds * @sample_rate).round.to_u64
+      group = @buses[bus.index]
+      if frames == 0_u64 && start_frame <= @sample_clock
+        group.gain = target_f
+        group.ramp = nil
+      else
+        group.ramp = GainRamp.new(start_frame, frames, group.gain, target_f, equal_power)
+      end
+    end
+
+    # Applies every bus gain in *snapshot* with a smooth transition ramp.
+    def apply_snapshot(snapshot : MixerSnapshot, buses : Hash(String, Bus),
+                       transition : Time::Span = 250.milliseconds) : Nil
+      check_owner
+      snapshot.bus_gains.each do |name, target|
+        if bus = buses[name]?
+          ramp_bus_gain(bus, target, transition)
+        end
+      end
+    end
+
+    # Adds a stereo DSP *effect* insert to *bus*.
+    def add_effect(bus : Bus, effect : Effect) : Effect
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].effects << effect
+      effect
+    end
+
+    # Removes all DSP effects from *bus*.
+    def clear_effects(bus : Bus) : Nil
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].effects.clear
+    end
+
+    # The DSP effects currently inserted on *bus*.
+    def effects(bus : Bus) : Array(Effect)
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].effects
+    end
+
+    # Peak and RMS meter levels captured on *bus* during the latest `#render`.
+    def meter(bus : Bus) : BusMeter
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].meter
     end
 
     def gain(voice : Voice, gain : Number) : Nil
       gain = gain.to_f32
       check_gain(gain)
-      playback(voice).gain = gain
+      state = playback(voice)
+      state.gain = gain
+      state.ramp = nil
+    end
+
+    # Schedules a sample-accurate gain ramp on *voice* (optionally equal-power
+    # for phase-locked adaptive music stem crossfades).
+    def ramp_voice_gain(voice : Voice, target : Number, *,
+                        start_frame : UInt64 = @sample_clock,
+                        duration_frames : UInt64 = 0_u64,
+                        equal_power : Bool = false) : Nil
+      target_f = target.to_f32
+      check_owner
+      check_gain(target_f)
+      state = playback(voice)
+      if duration_frames == 0_u64 && start_frame <= @sample_clock
+        state.gain = target_f
+        state.ramp = nil
+      else
+        state.ramp = GainRamp.new(start_frame, duration_frames, state.gain, target_f, equal_power)
+      end
     end
 
     def pitch(voice : Voice, pitch : Number) : Nil
@@ -309,18 +440,36 @@ module Garnet::Audio
       frames = output.size // 2
       finish = @sample_clock + frames.to_u64
       output.fill(0_f32)
-      @buses.each_with_index do |bus, index|
-        @effective[index] = index == 0 ? bus.gain : bus.gain * @effective[bus.parent]
-      end
+
+      bus_slices = @buses.map(&.ensure_buffer(output.size))
+
       @voices.each do |voice, state|
         if state.start < finish
           offset = state.start > @sample_clock ? (state.start - @sample_clock).to_i : 0
-          if ended = mix(state, output, offset, frames)
+          if ended = mix(state, bus_slices[state.bus], offset, frames)
             error = state.is_a?(Streaming) ? state.error : nil
             @finished << Completion.new(voice, error ? CompletionKind::Failed : CompletionKind::Finished, @sample_clock + ended.to_u64, error)
           end
         end
       end
+
+      # Process buses bottom-up (children always have index > parent):
+      # apply insert DSP effects, apply bus gain / ramp, measure peak & RMS,
+      # and sum into parent bus (or into `output` for master bus 0).
+      (@buses.size - 1).downto(0) do |bus_idx|
+        group = @buses[bus_idx]
+        buf = bus_slices[bus_idx]
+        group.effects.each { |effect| effect.process(buf, @sample_rate) }
+        apply_bus_gain(group, buf, frames, finish)
+        group.meter = measure_meter(buf, frames)
+        if bus_idx == 0
+          output.copy_from(buf)
+        else
+          parent_buf = bus_slices[group.parent]
+          buf.size.times { |idx| parent_buf[idx] += buf[idx] }
+        end
+      end
+
       @finished.sort_by!(&.sample_frame)
       @finished.each do |event|
         state = @voices.delete(event.voice)
@@ -332,15 +481,54 @@ module Garnet::Audio
       @sample_clock = finish
     end
 
+    private def apply_bus_gain(group : Group, buf : Slice(Float32), frames : Int32, finish : UInt64) : Nil
+      if ramp = group.ramp
+        frames.times do |frame|
+          gain = ramp.value_at(@sample_clock + frame.to_u64)
+          idx = frame * 2
+          buf[idx] *= gain
+          buf[idx + 1] *= gain
+        end
+        group.gain = ramp.value_at(finish)
+        group.ramp = nil if ramp.finished?(finish)
+      elsif group.gain != 1_f32
+        gain = group.gain
+        buf.size.times { |idx| buf[idx] *= gain }
+      end
+    end
+
+    private def measure_meter(buf : Slice(Float32), frames : Int32) : BusMeter
+      return BusMeter.new if frames == 0
+      peak_l = 0_f32
+      peak_r = 0_f32
+      sum_l = 0.0
+      sum_r = 0.0
+      frames.times do |frame|
+        left = buf[frame * 2]
+        right = buf[frame * 2 + 1]
+        al = left.abs.to_f32
+        ar = right.abs.to_f32
+        peak_l = al if al > peak_l
+        peak_r = ar if ar > peak_r
+        sum_l += left.to_f64 * left.to_f64
+        sum_r += right.to_f64 * right.to_f64
+      end
+      BusMeter.new(peak_l, peak_r, ::Math.sqrt(sum_l / frames).to_f32, ::Math.sqrt(sum_r / frames).to_f32)
+    end
+
     private def mix(state : Playback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      gain = state.gain * @effective[state.bus]
-      left = gain * (1_f32 - {state.pan, 0_f32}.max)
-      right = gain * (1_f32 + {state.pan, 0_f32}.min)
+      pan_left = 1_f32 - {state.pan, 0_f32}.max
+      pan_right = 1_f32 + {state.pan, 0_f32}.min
       step = state.pitch.to_f64 * state.sound.sample_rate / sample_rate
       cursor = state.cursor
       limit = state.limit
       loop_frames = state.loop_frames
+      ramp = state.ramp
       while offset < frames
+        frame_clock = @sample_clock + offset.to_u64
+        current_gain = ramp ? ramp.value_at(frame_clock) : state.gain
+        left = current_gain * pan_left
+        right = current_gain * pan_right
         frame = cursor.to_i
         next_frame = frame + 1
         if next_frame == limit
@@ -360,12 +548,25 @@ module Garnet::Audio
           cursor = first + (cursor - first) % (last - first)
         end
       end
+      if ramp
+        finish = @sample_clock + frames.to_u64
+        state.gain = ramp.value_at(finish)
+        state.ramp = nil if ramp.finished?(finish)
+      end
       state.cursor = cursor
       nil
     end
 
     private def mix(state : Streaming, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      gain = state.gain * @effective[state.bus]
+      gain = if ramp = state.ramp
+               finish = @sample_clock + frames.to_u64
+               val = ramp.value_at(@sample_clock + (frames // 2).to_u64)
+               state.gain = ramp.value_at(finish)
+               state.ramp = nil if ramp.finished?(finish)
+               val
+             else
+               state.gain
+             end
       left = gain * (1_f32 - {state.pan, 0_f32}.max)
       right = gain * (1_f32 + {state.pan, 0_f32}.min)
       state.mix(output, offset, frames, left, right)

@@ -88,6 +88,45 @@ module Garnet::Audio
     {loudest, total > 0 ? side / total : 0_f32}
   end
 
+  # Computes a Doppler pitch multiplier from relative listener/source positions
+  # and velocities along the line of sight. Approaching sources raise pitch (> 1);
+  # receding sources lower pitch (< 1).
+  def self.doppler_pitch(listener_pos : Position | Garnet::Math::Vec3,
+                         listener_vel : Position | Garnet::Math::Vec3,
+                         source_pos : Position | Garnet::Math::Vec3,
+                         source_vel : Position | Garnet::Math::Vec3, *,
+                         speed_of_sound : Float64 = 343.0,
+                         factor : Float64 = 1.0,
+                         min_pitch : Float32 = 0.25_f32,
+                         max_pitch : Float32 = 4.0_f32) : Float32
+    lp, lv = Position.from(listener_pos), Position.from(listener_vel)
+    sp, sv = Position.from(source_pos), Position.from(source_vel)
+    dx, dy, dz = sp.x - lp.x, sp.y - lp.y, sp.z - lp.z
+    dist = ::Math.hypot(::Math.hypot(dx, dy), dz)
+    return 1_f32 if dist < 1e-6 || factor <= 0.0 || speed_of_sound <= 0.0
+    nx, ny, nz = dx / dist, dy / dist, dz / dist
+    # Positive radial velocity means moving away from the other party.
+    v_listener = (lv.x * nx + lv.y * ny + lv.z * nz) * factor
+    v_source = (sv.x * nx + sv.y * ny + sv.z * nz) * factor
+    max_vel = speed_of_sound * 0.9
+    v_listener = v_listener.clamp(-max_vel, max_vel)
+    v_source = v_source.clamp(-max_vel, max_vel)
+    ratio = (speed_of_sound + v_listener) / (speed_of_sound + v_source)
+    ratio.to_f32.clamp(min_pitch, max_pitch)
+  end
+
+  # Converts an occlusion factor in `0.0..1.0` (0 = unobstructed, 1 = fully occluded)
+  # into `{gain_scale, lowpass_cutoff_hz}` for pairing with a bus `BiquadFilter`.
+  def self.occlusion_params(occlusion : Number, *,
+                            min_cutoff_hz : Float64 = 450.0,
+                            max_cutoff_hz : Float64 = 20_000.0,
+                            min_gain : Float32 = 0.15_f32) : Tuple(Float32, Float64)
+    occ = occlusion.to_f64.clamp(0.0, 1.0)
+    gain = (1.0 - (1.0 - min_gain) * occ).to_f32
+    cutoff = max_cutoff_hz * ((min_cutoff_hz / max_cutoff_hz) ** occ)
+    {gain, cutoff}
+  end
+
   # Places one-shots in shared stereo output. Changing listeners affects new
   # sounds; call `#place` to update playing ones.
   class SpatialMixer

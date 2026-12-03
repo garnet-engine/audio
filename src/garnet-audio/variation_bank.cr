@@ -1,0 +1,268 @@
+require "json"
+require "./mixer"
+
+module Garnet::Audio
+  # Selection mode for a `SfxGroup` inside a `SfxBank` (`garnet-sfx-bank-v1`).
+  enum SelectionMode
+    WeightedNoRepeat
+    Random
+    Sequence
+    Switch
+
+    def wire_name : String
+      to_s.underscore
+    end
+
+    def self.from_wire(name : String) : self
+      case name
+      when "weighted_no_repeat" then WeightedNoRepeat
+      when "random"             then Random
+      when "sequence"           then Sequence
+      when "switch"             then Switch
+      else                           raise ArgumentError.new("Unknown SFX selection mode #{name}")
+      end
+    end
+  end
+
+  # One variation entry inside a `SfxGroup`.
+  record VariationEntry, sound : String, weight : Float64 = 1.0, gain : Float32 = 1.0_f32, pitch : Float32 = 1.0_f32 do
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "sound"  => JSON::Any.new(sound),
+        "weight" => JSON::Any.new(weight),
+        "gain"   => JSON::Any.new(gain.to_f64),
+        "pitch"  => JSON::Any.new(pitch.to_f64),
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("VariationEntry must be an object")
+      sound = obj["sound"]?.try(&.as_s?) || raise ArgumentError.new("VariationEntry requires sound")
+      weight = obj["weight"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
+      gain = (obj["gain"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
+      pitch = (obj["pitch"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
+      raise ArgumentError.new("Variation weight must be > 0") unless weight > 0.0
+      new(sound, weight, gain, pitch)
+    end
+  end
+
+  # One named SFX group with weighted no-repeat shuffle, pitch/gain jitter,
+  # cooldowns, voice limits, and sequence/switch modes.
+  record SfxGroup,
+    name : String,
+    entries : Array(VariationEntry),
+    mode : SelectionMode = SelectionMode::WeightedNoRepeat,
+    bus : String = "sfx",
+    gain : Float32 = 1.0_f32,
+    gain_jitter : Float32 = 0.0_f32,
+    pitch : Float32 = 1.0_f32,
+    pitch_jitter : Float32 = 0.0_f32,
+    cooldown_seconds : Float64 = 0.0,
+    max_voices : Int32 = 8,
+    switch_parameter : String? = nil,
+    switch_cases : Hash(String, Int32) = {} of String => Int32 do
+    def validate : Nil
+      raise ArgumentError.new("SFX group name cannot be empty") if name.strip.empty?
+      raise ArgumentError.new("SFX group #{name} must have at least one variation") if entries.empty?
+      raise ArgumentError.new("SFX group #{name} cooldown must be >= 0") if cooldown_seconds < 0.0
+      raise ArgumentError.new("SFX group #{name} max_voices must be > 0") if max_voices <= 0
+      switch_cases.each do |key, idx|
+        unless 0 <= idx < entries.size
+          raise ArgumentError.new("SFX group #{name} switch case #{key} index #{idx} out of range")
+        end
+      end
+    end
+
+    def to_json_any : JSON::Any
+      cases = {} of String => JSON::Any
+      switch_cases.each { |key, idx| cases[key] = JSON::Any.new(idx.to_i64) }
+      fields = {
+        "name"             => JSON::Any.new(name),
+        "mode"             => JSON::Any.new(mode.wire_name),
+        "bus"              => JSON::Any.new(bus),
+        "gain"             => JSON::Any.new(gain.to_f64),
+        "gain_jitter"      => JSON::Any.new(gain_jitter.to_f64),
+        "pitch"            => JSON::Any.new(pitch.to_f64),
+        "pitch_jitter"     => JSON::Any.new(pitch_jitter.to_f64),
+        "cooldown_seconds" => JSON::Any.new(cooldown_seconds),
+        "max_voices"       => JSON::Any.new(max_voices.to_i64),
+        "entries"          => JSON::Any.new(entries.map(&.to_json_any)),
+      }
+      switch_parameter.try { |param| fields["switch_parameter"] = JSON::Any.new(param) }
+      fields["switch_cases"] = JSON::Any.new(cases) unless cases.empty?
+      JSON::Any.new(fields)
+    end
+
+    def self.from_json_any(name : String, node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("SfxGroup must be an object")
+      mode = SelectionMode.from_wire(obj["mode"]?.try(&.as_s?) || "weighted_no_repeat")
+      bus = obj["bus"]?.try(&.as_s?) || "sfx"
+      raw_entries = obj["entries"]?.try(&.as_a?) || raise ArgumentError.new("SfxGroup #{name} requires entries")
+      entries = raw_entries.map { |item| VariationEntry.from_json_any(item) }
+      cases = {} of String => Int32
+      if raw_cases = obj["switch_cases"]?.try(&.as_h?)
+        raw_cases.each { |key, val| cases[key] = val.as_i }
+      end
+      group = new(
+        name: name,
+        entries: entries,
+        mode: mode,
+        bus: bus,
+        gain: parse_num(obj, "gain", 1.0).to_f32,
+        gain_jitter: parse_num(obj, "gain_jitter", 0.0).to_f32,
+        pitch: parse_num(obj, "pitch", 1.0).to_f32,
+        pitch_jitter: parse_num(obj, "pitch_jitter", 0.0).to_f32,
+        cooldown_seconds: parse_num(obj, "cooldown_seconds", 0.0),
+        max_voices: obj["max_voices"]?.try(&.as_i?) || 8,
+        switch_parameter: obj["switch_parameter"]?.try(&.as_s?),
+        switch_cases: cases,
+      )
+      group.validate
+      group
+    end
+
+    private def self.parse_num(obj : Hash(String, JSON::Any), key : String, default : Float64) : Float64
+      obj[key]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || default
+    end
+  end
+
+  # Sound Variation Bank asset (`garnet-sfx-bank-v1`, `.sfxbank.json`).
+  class SfxBank
+    VERSION = 1
+    FORMAT  = "garnet-sfx-bank-v1"
+
+    getter groups : Hash(String, SfxGroup)
+
+    def initialize(@groups : Hash(String, SfxGroup) = {} of String => SfxGroup)
+      @groups.each_value(&.validate)
+    end
+
+    def to_json_any : JSON::Any
+      raw_groups = {} of String => JSON::Any
+      @groups.each { |name, group| raw_groups[name] = group.to_json_any }
+      JSON::Any.new({
+        "version" => JSON::Any.new(VERSION.to_i64),
+        "format"  => JSON::Any.new(FORMAT),
+        "groups"  => JSON::Any.new(raw_groups),
+      })
+    end
+
+    def to_json : String
+      to_json_any.to_pretty_json + "\n"
+    end
+
+    def self.from_json(source : String | JSON::Any) : self
+      tree = source.is_a?(String) ? JSON.parse(source) : source
+      obj = tree.as_h? || raise ArgumentError.new("SfxBank must be a JSON object")
+      ver = obj["version"]?.try(&.as_i?) || raise ArgumentError.new("SfxBank requires version")
+      raise ArgumentError.new("Unsupported SfxBank version #{ver}") unless ver == VERSION
+      if fmt = obj["format"]?.try(&.as_s?)
+        raise ArgumentError.new("Unsupported SfxBank format #{fmt}") unless fmt == FORMAT
+      end
+      groups = {} of String => SfxGroup
+      if raw = obj["groups"]?.try(&.as_h?)
+        raw.each { |name, val| groups[name] = SfxGroup.from_json_any(name, val) }
+      end
+      new(groups)
+    end
+
+    def self.load(source : Content::Source) : self
+      from_json(source.open(&.gets_to_end))
+    end
+  end
+
+  # One triggered variation result from `SfxBankPlayer#trigger`.
+  record BankPlayResult, voice : Voice, sound_id : String, entry_index : Int32, gain : Float32, pitch : Float32
+
+  # Stateful player for a `SfxBank` enforcing weighted no-repeat shuffle,
+  # pitch/gain jitter, sample-clock cooldowns, voice limits, sequences and switches.
+  class SfxBankPlayer
+    private class GroupState
+      property last_index : Int32? = nil
+      property sequence_index : Int32 = 0
+      property last_played_frame : UInt64? = nil
+      getter active_voices = [] of Voice
+    end
+
+    getter bank : SfxBank
+    @sounds : Hash(String, Sound)
+    @mixer : Mixer
+    @buses : Hash(String, Bus)
+    @rng : Random
+    @states = {} of String => GroupState
+
+    def initialize(@bank : SfxBank, @sounds : Hash(String, Sound), @mixer : Mixer,
+                   @buses : Hash(String, Bus) = {} of String => Bus, *, seed : Int64? = nil)
+      @rng = seed ? Random.new(seed) : Random.new
+    end
+
+    # Triggers group *group_name*, returning `nil` if suppressed by cooldown or
+    # voice limit.
+    def trigger(group_name : String, *, parameters : Hash(String, String) = {} of String => String,
+                gain_scale : Float32 = 1.0_f32, pan : Float32 = 0.0_f32) : BankPlayResult?
+      group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
+      state = @states[group_name] ||= GroupState.new
+      now = @mixer.sample_clock
+
+      if group.cooldown_seconds > 0.0 && (last = state.last_played_frame)
+        min_frames = (group.cooldown_seconds * @mixer.sample_rate).round.to_u64
+        return if now - last < min_frames
+      end
+
+      state.active_voices.select! { |voice| @mixer.active?(voice) }
+      return if state.active_voices.size >= group.max_voices
+
+      entry_idx = pick_entry_index(group, state, parameters)
+      entry = group.entries[entry_idx]
+      sound = @sounds[entry.sound]? || raise ArgumentError.new("Sound #{entry.sound} not loaded in SfxBankPlayer")
+      bus = @buses[group.bus]? || @mixer.master
+
+      gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter).clamp(0_f32, 1_f32)
+      pitch = apply_jitter(group.pitch * entry.pitch, group.pitch_jitter).clamp(0.1_f32, 4.0_f32)
+
+      voice = @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan)
+      state.last_index = entry_idx
+      state.last_played_frame = now
+      state.active_voices << voice
+      BankPlayResult.new(voice, entry.sound, entry_idx, gain, pitch)
+    end
+
+    private def pick_entry_index(group : SfxGroup, state : GroupState, parameters : Hash(String, String)) : Int32
+      case group.mode
+      in .sequence?
+        idx = state.sequence_index % group.entries.size
+        state.sequence_index = idx + 1
+        idx
+      in .switch?
+        param = group.switch_parameter
+        val = param ? parameters[param]? : nil
+        (val && group.switch_cases[val]?) || 0
+      in .random?
+        pick_weighted(group.entries, exclude: nil)
+      in .weighted_no_repeat?
+        exclude = group.entries.size > 1 ? state.last_index : nil
+        pick_weighted(group.entries, exclude: exclude)
+      end
+    end
+
+    private def pick_weighted(entries : Array(VariationEntry), *, exclude : Int32?) : Int32
+      total = 0.0
+      entries.each_with_index { |entry, idx| total += entry.weight unless idx == exclude }
+      return 0 if total <= 0.0
+      roll = @rng.rand * total
+      accum = 0.0
+      entries.each_with_index do |entry, idx|
+        next if idx == exclude
+        accum += entry.weight
+        return idx if roll <= accum
+      end
+      entries.size - 1
+    end
+
+    private def apply_jitter(base : Float32, jitter : Float32) : Float32
+      return base if jitter <= 0_f32
+      offset = (@rng.rand * 2.0 - 1.0).to_f32 * jitter
+      base + offset
+    end
+  end
+end
