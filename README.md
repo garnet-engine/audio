@@ -1,7 +1,8 @@
 # Garnet Audio
 
-An owner-driven stereo mixer and optional default-device output backed by
-vendored miniaudio 0.11.23. Use the mixer alone for headless and offline work.
+An owner-driven stereo mixer, optional default-device output and microphone
+capture, backed by vendored miniaudio 0.11.23. Use the mixer alone for
+headless and offline work.
 
 ```sh
 cmake -S audio/native -B audio/native/build -DCMAKE_BUILD_TYPE=Release
@@ -16,7 +17,8 @@ needs installing. Without an output device, `Device.new` raises and
 
 Create an immutable `Sound` from normalized interleaved Float32 samples,
 decode a short memory-backed WAV, FLAC, or MP3 via `Sound.decode(bytes)`, or
-read one from a `Garnet::Content::Source` with `Sound.load(source)`. Requiring
+read one from a `Garnet::Content::Source` with `Sound.load(source)`.
+`Sound#samples` is a read-only view of its interleaved stereo samples. Requiring
 the shard registers a default `"sound"` importer for `.wav`, `.flac` and `.mp3`
 (see [content](../content/README.md#default-importers)). A `Mixer`
 plays sounds on nested gain buses and supports stop, seek, pitch, pan, loop
@@ -76,6 +78,64 @@ and pitch arguments on `Mixer`, `Output` and `SpatialMixer` accept any
 The mixer runs on its creating thread. `Device#pump` fills an output buffer
 on that thread and the native audio callback consumes it independently.
 `Mixer#render` writes to a caller-provided buffer for offline or custom output.
+
+## Devices and microphone capture
+
+`Audio.capture_devices` and `Audio.playback_devices` list devices without
+opening them. Each `DeviceInfo` has a `name`, an opaque `id`, a `default?`
+flag and its native `formats` (`DeviceFormat`: sample format, channels and
+rate, where zero means "any"). Ids belong to the backend that listed them and
+can change across plug events, so persist the name and look it up again.
+
+`Capture.new` opens the default input (or `Capture.new(info.id)`) on its owner
+thread. It delivers interleaved Float32 at the requested `sample_rate` and
+`channels` (48 kHz mono by default; pass `nil` for the device's native
+values) and reports the device's own `device_format`, `device_channels` and
+`device_sample_rate`. The realtime callback writes into a preallocated
+lock-free ring of `capacity` frames and updates atomic meters; it never
+allocates or locks. The owner pulls:
+
+```crystal
+capture = Garnet::Audio::Capture.new
+recording = Garnet::Audio::Recording.new(capture)
+begin
+  capture.start
+  # Every frame on the owner thread:
+  recording.pull(capture)          # or capture.read(buffer) for raw frames
+  level = capture.meter            # peak/RMS (linear and dBFS) since the last call
+  dropped = capture.stats.overrun_frames
+ensure
+  capture.stop
+  capture.close
+end
+recording.write_wav("take.wav")    # 16-bit PCM; bits: 32 writes float
+sound = recording.to_sound         # stereo Sound for a Mixer
+```
+
+Read at least once per `capacity` frames: input that does not fit is dropped
+and counted in `stats.overrun_frames` (it is still metered). `stop` keeps the
+ring's frames; `start` resumes. `Recording` stops at `max_frames` (ten
+minutes by default) and leaves the rest in the ring.
+
+`Capture.headless(sample_rate:, channels:, capacity:)` has no device;
+`#inject(samples)` feeds the same native producer path the callback uses, for
+deterministic specs and offline analysis. `Backend::Null` selects miniaudio's
+virtual device, which needs no hardware and captures silence in real time.
+`Backend::System`, the default for everything, never falls back to it.
+
+Platform notes:
+
+- **macOS and iOS** ask the user for microphone access the first time a
+  capture device opens, and `Capture.new` blocks inside Core Audio until the
+  prompt is answered. App bundles must declare `NSMicrophoneUsageDescription`
+  in `Info.plist` or the process is denied (or killed, on iOS). A binary run
+  from a terminal inherits the terminal's permission. Listing devices needs
+  no permission. On iOS miniaudio sets the `PlayAndRecord` session category.
+- **Android** needs the `RECORD_AUDIO` permission in the manifest and granted
+  at run time.
+- **Windows** captures through WASAPI and **Linux** through PulseAudio, ALSA
+  or JACK, all loaded at run time; nothing else needs installing.
+- Without an input device or permission, `Capture.new` raises `Audio::Error`.
 
 ## Audio plugin
 
