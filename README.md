@@ -5,8 +5,14 @@ vendored miniaudio 0.11.23. Use the mixer alone for headless and offline work.
 
 ```sh
 cmake -S audio/native -B audio/native/build -DCMAKE_BUILD_TYPE=Release
-cmake --build audio/native/build --parallel
+cmake --build audio/native/build --config Release --parallel
 ```
+
+On Windows, run the same commands with CMake and Visual Studio 2022 (the C++
+workload, which provides MSVC); they produce `native/build/garnet-audio.lib`.
+miniaudio loads WASAPI and its other backends at run time, so nothing else
+needs installing. Without an output device, `Device.new` raises and
+`Plugin.new(device: true)` falls back to its headless mixer.
 
 Create an immutable `Sound` from normalized interleaved Float32 samples,
 decode a short memory-backed WAV, FLAC, or MP3 via `Sound.decode(bytes)`, or
