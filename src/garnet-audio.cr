@@ -34,6 +34,27 @@ lib GarnetMiniaudio
   fun output_write = ga_output_write(output : Void*, samples : Float32*, frames : UInt32) : UInt32
   fun output_stats = ga_output_stats(output : Void*, consumed : UInt64*, underrun : UInt64*)
   fun output_close = ga_output_close(output : Void*)
+  fun device_id_size = ga_device_id_size : LibC::SizeT
+  fun devices_open = ga_devices_open(type : Int32, backend : Int32, result : Int32*) : Void*
+  fun devices_count = ga_devices_count(devices : Void*) : UInt32
+  fun devices_name = ga_devices_name(devices : Void*, index : UInt32) : UInt8*
+  fun devices_is_default = ga_devices_is_default(devices : Void*, index : UInt32) : Int32
+  fun devices_id = ga_devices_id(devices : Void*, index : UInt32) : UInt8*
+  fun devices_format_count = ga_devices_format_count(devices : Void*, index : UInt32) : UInt32
+  fun devices_format = ga_devices_format(devices : Void*, index : UInt32, format_index : UInt32, format : Int32*, channels : UInt32*, rate : UInt32*, flags : UInt32*)
+  fun devices_close = ga_devices_close(devices : Void*)
+  fun capture_open = ga_capture_open(backend : Int32, device_id : UInt8*, rate : UInt32, channels : UInt32, capacity : UInt32, result : Int32*) : Void*
+  fun capture_open_headless = ga_capture_open_headless(rate : UInt32, channels : UInt32, capacity : UInt32, result : Int32*) : Void*
+  fun capture_format = ga_capture_format(capture : Void*, rate : UInt32*, channels : UInt32*, device_format : Int32*, device_channels : UInt32*, device_rate : UInt32*)
+  fun capture_start = ga_capture_start(capture : Void*) : Int32
+  fun capture_stop = ga_capture_stop(capture : Void*) : Int32
+  fun capture_is_started = ga_capture_is_started(capture : Void*) : Int32
+  fun capture_inject = ga_capture_inject(capture : Void*, samples : Float32*, frames : UInt32) : UInt32
+  fun capture_available = ga_capture_available(capture : Void*) : UInt32
+  fun capture_read = ga_capture_read(capture : Void*, samples : Float32*, frames : UInt32) : UInt32
+  fun capture_stats = ga_capture_stats(capture : Void*, captured : UInt64*, overrun : UInt64*)
+  fun capture_meter = ga_capture_meter(capture : Void*, peak : Float32*, square_sum : Float64*, frames : UInt64*)
+  fun capture_close = ga_capture_close(capture : Void*)
 end
 
 # Base class for every error raised by Garnet shards.
@@ -66,6 +87,9 @@ require "./garnet-audio/dsp"
 require "./garnet-audio/mixer_config"
 require "./garnet-audio/mixer"
 require "./garnet-audio/device"
+require "./garnet-audio/device_info"
+require "./garnet-audio/capture"
+require "./garnet-audio/recording"
 require "./garnet-audio/spatial"
 require "./garnet-audio/variation_bank"
 require "./garnet-audio/adaptive_music"

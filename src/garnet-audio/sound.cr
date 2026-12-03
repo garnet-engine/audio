@@ -16,6 +16,12 @@ module Garnet::Audio
       @samples.size // 2
     end
 
+    # A read-only view of the interleaved stereo samples, for waveform
+    # display and analysis.
+    def samples : Slice(Float32)
+      Slice.new(@samples.to_unsafe, @samples.size, read_only: true)
+    end
+
     # Decode a short in-memory asset off the audio callback.
     def self.decode(bytes : Bytes, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
       Audio.check_rate(sample_rate)
