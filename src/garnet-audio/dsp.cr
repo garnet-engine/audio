@@ -359,4 +359,329 @@ module Garnet::Audio
       @allpass_r = ALLPASS_DELAYS_R.map { |len| AllpassFilter.new((len * scale).round.to_i) }.to_a
     end
   end
+
+  # Nonlinear waveshaping modes for `DistortionEffect`.
+  enum DistortionKind
+    HardClip
+    SoftClip
+    Foldback
+    BitCrush
+  end
+
+  # Stereo distortion / waveshaper effect supporting hard clipping, soft tanh
+  # saturation, wavefolder foldback, and bit-depth quantization (bitcrush).
+  class DistortionEffect < Effect
+    property kind : DistortionKind
+    getter drive : Float32
+    getter mix : Float32
+    getter bit_depth : Int32
+
+    def initialize(@kind : DistortionKind = DistortionKind::SoftClip,
+                   drive : Number = 2.0_f32,
+                   mix : Number = 1.0_f32,
+                   @bit_depth : Int32 = 8)
+      @drive = drive.to_f32
+      @mix = mix.to_f32
+      validate_params
+    end
+
+    def drive=(value : Number) : Float32
+      val = value.to_f32
+      raise ArgumentError.new("Distortion drive must be finite and > 0") unless val.finite? && val > 0_f32
+      @drive = val
+    end
+
+    def mix=(value : Number) : Float32
+      val = value.to_f32
+      raise ArgumentError.new("Distortion mix must be in [0, 1]") unless (0_f32..1_f32).includes?(val)
+      @mix = val
+    end
+
+    def bit_depth=(value : Int32) : Int32
+      raise ArgumentError.new("Distortion bit_depth must be in 1..24") unless (1..24).includes?(value)
+      @bit_depth = value
+    end
+
+    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
+      return if @bypassed
+      dry = 1_f32 - @mix
+      buffer.size.times do |idx|
+        input = buffer[idx]
+        wet = shape(input * @drive)
+        buffer[idx] = input * dry + wet * @mix
+      end
+    end
+
+    private def validate_params : Nil
+      raise ArgumentError.new("Distortion drive must be finite and > 0") unless @drive.finite? && @drive > 0_f32
+      raise ArgumentError.new("Distortion mix must be in [0, 1]") unless (0_f32..1_f32).includes?(@mix)
+      raise ArgumentError.new("Distortion bit_depth must be in 1..24") unless (1..24).includes?(@bit_depth)
+    end
+
+    private def shape(driven : Float32) : Float32
+      case @kind
+      in .hard_clip?
+        driven.clamp(-1_f32, 1_f32)
+      in .soft_clip?
+        ::Math.tanh(driven.to_f64).to_f32
+      in .foldback?
+        fold_sample(driven.to_f64).to_f32
+      in .bit_crush?
+        crush_sample(driven.clamp(-1_f32, 1_f32))
+      end
+    end
+
+    private def fold_sample(val : Float64) : Float64
+      phase = 0.25 * (val - 1.0)
+      wrapped = phase - phase.floor
+      4.0 * (wrapped - 0.5).abs - 1.0
+    end
+
+    private def crush_sample(clamped : Float32) : Float32
+      steps = (1_i64 << (@bit_depth - 1)).to_f64
+      ((clamped.to_f64 * steps).round / steps).clamp(-1.0, 1.0).to_f32
+    end
+  end
+
+  # Three-band stereo parametric EQ (low-shelf, mid-peaking, high-shelf).
+  class EQFilter < Effect
+    getter low_gain_db : Float64
+    getter low_freq_hz : Float64
+    getter low_q : Float64
+    getter mid_gain_db : Float64
+    getter mid_freq_hz : Float64
+    getter mid_q : Float64
+    getter high_gain_db : Float64
+    getter high_freq_hz : Float64
+    getter high_q : Float64
+
+    @low : BiquadFilter
+    @mid : BiquadFilter
+    @high : BiquadFilter
+
+    def initialize(@low_gain_db : Float64 = 0.0, @mid_gain_db : Float64 = 0.0, @high_gain_db : Float64 = 0.0,
+                   *, @low_freq_hz : Float64 = 120.0, @mid_freq_hz : Float64 = 1000.0, @high_freq_hz : Float64 = 6000.0,
+                   @low_q : Float64 = 0.70710678, @mid_q : Float64 = 1.0, @high_q : Float64 = 0.70710678)
+      @low = BiquadFilter.new(BiquadFilter::Mode::LowShelf, @low_freq_hz, @low_q, @low_gain_db)
+      @mid = BiquadFilter.new(BiquadFilter::Mode::Peaking, @mid_freq_hz, @mid_q, @mid_gain_db)
+      @high = BiquadFilter.new(BiquadFilter::Mode::HighShelf, @high_freq_hz, @high_q, @high_gain_db)
+    end
+
+    def configure(*, low_gain_db : Float64 = @low_gain_db, low_freq_hz : Float64 = @low_freq_hz, low_q : Float64 = @low_q,
+                  mid_gain_db : Float64 = @mid_gain_db, mid_freq_hz : Float64 = @mid_freq_hz, mid_q : Float64 = @mid_q,
+                  high_gain_db : Float64 = @high_gain_db, high_freq_hz : Float64 = @high_freq_hz, high_q : Float64 = @high_q) : Nil
+      @low_gain_db, @low_freq_hz, @low_q = low_gain_db, low_freq_hz, low_q
+      @mid_gain_db, @mid_freq_hz, @mid_q = mid_gain_db, mid_freq_hz, mid_q
+      @high_gain_db, @high_freq_hz, @high_q = high_gain_db, high_freq_hz, high_q
+      @low.configure(mode: BiquadFilter::Mode::LowShelf, cutoff_hz: @low_freq_hz, q: @low_q, gain_db: @low_gain_db)
+      @mid.configure(mode: BiquadFilter::Mode::Peaking, cutoff_hz: @mid_freq_hz, q: @mid_q, gain_db: @mid_gain_db)
+      @high.configure(mode: BiquadFilter::Mode::HighShelf, cutoff_hz: @high_freq_hz, q: @high_q, gain_db: @high_gain_db)
+    end
+
+    def reset : Nil
+      @low.reset
+      @mid.reset
+      @high.reset
+    end
+
+    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
+      return if @bypassed
+      @low.process(buffer, sample_rate)
+      @mid.process(buffer, sample_rate)
+      @high.process(buffer, sample_rate)
+    end
+  end
+
+  # Stereo equal-power panning insert effect (`-1.0..1.0`) with smooth ramping.
+  class PanningControl < Effect
+    getter pan : Float32
+    getter current_pan : Float32
+    property smoothing_seconds : Float64
+
+    @ramp_start : Float32
+    @ramp_duration_seconds : Float64 = 0.0
+    @ramp_elapsed_seconds : Float64 = 0.0
+
+    def initialize(pan : Number = 0.0_f32, *, @smoothing_seconds : Float64 = 0.005)
+      val = validate_pan(pan.to_f32)
+      validate_duration(@smoothing_seconds)
+      @pan = val
+      @current_pan = val
+      @ramp_start = val
+    end
+
+    def pan=(value : Number) : Float32
+      set_pan(value, @smoothing_seconds)
+      @pan
+    end
+
+    def set_pan(target : Number, duration_seconds : Float64 = @smoothing_seconds) : Nil
+      val = validate_pan(target.to_f32)
+      validate_duration(duration_seconds)
+      @pan = val
+      if duration_seconds == 0.0
+        @current_pan = val
+        @ramp_start = val
+        @ramp_duration_seconds = 0.0
+        @ramp_elapsed_seconds = 0.0
+      else
+        @ramp_start = @current_pan
+        @ramp_duration_seconds = duration_seconds
+        @ramp_elapsed_seconds = 0.0
+      end
+    end
+
+    def reset : Nil
+      @current_pan = @pan
+      @ramp_start = @pan
+      @ramp_duration_seconds = 0.0
+      @ramp_elapsed_seconds = 0.0
+    end
+
+    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
+      return if @bypassed
+      frames = buffer.size // 2
+      dt = 1.0 / sample_rate.to_f64
+      frames.times do |frame|
+        pan_now = advance_pan(dt)
+        angle = (pan_now.to_f64 + 1.0) * 0.25 * ::Math::PI
+        left_gain = ::Math.cos(angle).to_f32
+        right_gain = ::Math.sin(angle).to_f32
+        idx = frame * 2
+        buffer[idx] *= left_gain
+        buffer[idx + 1] *= right_gain
+      end
+    end
+
+    private def advance_pan(dt : Float64) : Float32
+      return @current_pan if @ramp_duration_seconds <= 0.0
+      @ramp_elapsed_seconds += dt
+      if @ramp_elapsed_seconds >= @ramp_duration_seconds
+        @current_pan = @pan
+        @ramp_duration_seconds = 0.0
+      else
+        progress = @ramp_elapsed_seconds / @ramp_duration_seconds
+        @current_pan = (@ramp_start + (@pan - @ramp_start) * progress).to_f32
+      end
+      @current_pan
+    end
+
+    private def validate_pan(val : Float32) : Float32
+      raise ArgumentError.new("PanningControl pan must be in [-1, 1]") unless (-1_f32..1_f32).includes?(val)
+      val
+    end
+
+    private def validate_duration(secs : Float64) : Nil
+      raise ArgumentError.new("PanningControl duration must be finite and >= 0") unless secs.finite? && secs >= 0.0
+    end
+  end
+
+  # Stereo dB / linear gain insert effect with smooth per-sample ramping.
+  class VolumeControl < Effect
+    getter gain : Float32
+    getter current_gain : Float32
+    property smoothing_seconds : Float64
+
+    @ramp_start : Float32
+    @ramp_duration_seconds : Float64 = 0.0
+    @ramp_elapsed_seconds : Float64 = 0.0
+
+    def initialize(gain : Number = 1.0_f32, *, @smoothing_seconds : Float64 = 0.005)
+      val = validate_gain(gain.to_f32)
+      validate_duration(@smoothing_seconds)
+      @gain = val
+      @current_gain = val
+      @ramp_start = val
+    end
+
+    def self.from_db(db : Number, *, smoothing_seconds : Float64 = 0.005) : self
+      new(db_to_linear(db.to_f64), smoothing_seconds: smoothing_seconds)
+    end
+
+    def self.db_to_linear(db : Float64) : Float32
+      raise ArgumentError.new("VolumeControl dB must be finite") unless db.finite?
+      return 0_f32 if db <= -120.0
+      (10.0 ** (db / 20.0)).to_f32
+    end
+
+    def self.linear_to_db(gain : Float32) : Float64
+      return -120.0 if gain <= 1e-6_f32
+      20.0 * ::Math.log10(gain.to_f64)
+    end
+
+    def gain_db : Float64
+      VolumeControl.linear_to_db(@gain)
+    end
+
+    def gain=(value : Number) : Float32
+      set_gain(value, @smoothing_seconds)
+      @gain
+    end
+
+    def gain_db=(db : Number) : Float64
+      set_gain_db(db, @smoothing_seconds)
+      db.to_f64
+    end
+
+    def set_gain(target : Number, duration_seconds : Float64 = @smoothing_seconds) : Nil
+      val = validate_gain(target.to_f32)
+      validate_duration(duration_seconds)
+      @gain = val
+      if duration_seconds == 0.0
+        @current_gain = val
+        @ramp_start = val
+        @ramp_duration_seconds = 0.0
+        @ramp_elapsed_seconds = 0.0
+      else
+        @ramp_start = @current_gain
+        @ramp_duration_seconds = duration_seconds
+        @ramp_elapsed_seconds = 0.0
+      end
+    end
+
+    def set_gain_db(db : Number, duration_seconds : Float64 = @smoothing_seconds) : Nil
+      set_gain(VolumeControl.db_to_linear(db.to_f64), duration_seconds)
+    end
+
+    def reset : Nil
+      @current_gain = @gain
+      @ramp_start = @gain
+      @ramp_duration_seconds = 0.0
+      @ramp_elapsed_seconds = 0.0
+    end
+
+    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
+      return if @bypassed
+      frames = buffer.size // 2
+      dt = 1.0 / sample_rate.to_f64
+      frames.times do |frame|
+        gain_now = advance_gain(dt)
+        idx = frame * 2
+        buffer[idx] *= gain_now
+        buffer[idx + 1] *= gain_now
+      end
+    end
+
+    private def advance_gain(dt : Float64) : Float32
+      return @current_gain if @ramp_duration_seconds <= 0.0
+      @ramp_elapsed_seconds += dt
+      if @ramp_elapsed_seconds >= @ramp_duration_seconds
+        @current_gain = @gain
+        @ramp_duration_seconds = 0.0
+      else
+        progress = @ramp_elapsed_seconds / @ramp_duration_seconds
+        @current_gain = (@ramp_start + (@gain - @ramp_start) * progress).to_f32
+      end
+      @current_gain
+    end
+
+    private def validate_gain(val : Float32) : Float32
+      raise ArgumentError.new("VolumeControl gain must be finite and >= 0") unless val.finite? && val >= 0_f32
+      val
+    end
+
+    private def validate_duration(secs : Float64) : Nil
+      raise ArgumentError.new("VolumeControl duration must be finite and >= 0") unless secs.finite? && secs >= 0.0
+    end
+  end
 end
