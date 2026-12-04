@@ -130,4 +130,30 @@ describe "native release" do
     main.released.should eq(main_released)
     world.close
   end
+
+  it "retires the mixer thread's release queue when the output closes" do
+    before = Garnet::ReleaseQueue.registered
+    world = Garnet::World.new
+    world.add_plugin(Garnet::Audio::Plugin.new(device: true))
+    output = world.resource(Garnet::Audio::Output)
+    holder = [] of Thread
+    released = Atomic(Int32).new(0)
+    ready = Atomic(Bool).new(false)
+    output.send do |_|
+      holder << Thread.current
+      # A release the mixer thread still owes when it exits.
+      Garnet::ReleaseQueue.current.enqueue { released.add(1); nil }
+      ready.set(true, :release)
+    end
+    world.frame(0_f32)
+    deadline = Time.instant + 3.seconds
+    until ready.get(:acquire) || Time.instant > deadline
+      sleep 5.milliseconds
+    end
+    ready.get(:acquire).should be_true
+    world.close
+    released.get.should eq(1)
+    Garnet::ReleaseQueue.for(holder.first).retired?.should be_true
+    Garnet::ReleaseQueue.registered.should be <= before + 1
+  end
 end
