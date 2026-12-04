@@ -79,6 +79,10 @@ module Garnet::Audio
 end
 
 require "./garnet-audio/sound"
+require "./garnet-audio/sound_source"
+require "./garnet-audio/tween"
+require "./garnet-audio/clock"
+require "./garnet-audio/modulator"
 require "./garnet-audio/dsp"
 require "./garnet-audio/mixer_config"
 require "./garnet-audio/mixer"
