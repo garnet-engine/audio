@@ -811,7 +811,9 @@ module Garnet::Audio
           begin
             owned.try &.close
           ensure
-            ReleaseQueue.drain_current
+            # The thread ends here: run what is left and drop its queue, so
+            # later releases for it run wherever they are finalized.
+            ReleaseQueue.retire
           end
         end
       end
