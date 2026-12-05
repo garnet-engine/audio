@@ -1,6 +1,7 @@
 module Garnet::Audio
   # Stores an owned copy of raw interleaved stereo PCM samples at a fixed rate in Hz.
-  # Encoded audio streams (WAV, FLAC, MP3) are decoded to raw PCM by `Kino::Audio`.
+  # Encoded audio streams (WAV, AIFF, CAF, FLAC, MP3, Ogg Vorbis, Opus, AAC, M4A/ALAC)
+  # are decoded to raw PCM by `Kino::Audio`.
   class Sound
     getter sample_rate : Int32
     @samples : Slice(Float32)
@@ -35,12 +36,12 @@ module Garnet::Audio
       raise Error.new("Audio decoding failed: #{ex.message}")
     end
 
-    # Decodes an in-memory encoded asset (WAV, FLAC, or MP3) off the audio callback via `Kino::Audio`.
+    # Decodes an in-memory encoded audio asset off the audio callback via `Kino::Audio`.
     def self.decode(bytes : Bytes, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
       decode(IO::Memory.new(bytes, writeable: false), sample_rate: sample_rate, max_frames: max_frames)
     end
 
-    # Reads and decodes a short WAV, FLAC, or MP3 asset from *source* via `Kino::Audio`.
+    # Reads and decodes a short audio asset from *source* via `Kino::Audio`.
     #
     # ```
     # sound = Garnet::Audio::Sound.load(Garnet::Content::FileSource.new("chime.wav"))
