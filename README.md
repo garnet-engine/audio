@@ -16,10 +16,12 @@ needs installing. Without an output device, `Device.new` raises and
 `Plugin.new(device: true)` falls back to its headless mixer.
 
 Create an immutable `Sound` from normalized interleaved Float32 samples,
-decode a short memory-backed WAV, FLAC, or MP3 via `Sound.decode(bytes)`, or
+decode a short memory-backed WAV, AIFF, CAF, FLAC, MP3, Ogg Vorbis, Opus,
+AAC, or M4A (AAC/ALAC) stream via `Sound.decode(bytes)`, or
 read one from a `Garnet::Content::Source` with `Sound.load(source)`.
 `Sound#samples` is a read-only view of its interleaved stereo samples. Requiring
-the shard registers a default `"sound"` importer for `.wav`, `.flac` and `.mp3`
+the shard registers a default `"sound"` importer for `.wav`, `.aiff`, `.aif`,
+`.caf`, `.flac`, `.mp3`, `.ogg`, `.opus`, `.aac`, and `.m4a`
 (see [content](../content/README.md#default-importers)). A `Mixer`
 plays sounds on nested gain buses and supports stop, seek, pitch, pan, loop
 points and sample-clock scheduling. Loop bounds are zero-based source frame
@@ -47,8 +49,8 @@ ensure
 end
 ```
 
-Use `Mixer#play_stream(path, bus: music, loop: true)` for long WAV, FLAC, or
-MP3 files, or pass a `Garnet::Content::Source` instead of a path. A
+Use `Mixer#play_stream(path, bus: music, loop: true)` for long WAV, AIFF, CAF,
+FLAC, MP3, Ogg Vorbis, Opus, AAC, or M4A files, or pass a `Garnet::Content::Source` instead of a path. A
 `FileSource` is checked against its revision and then streamed from its path;
 other sources are read into memory once when the voice starts and decoded
 incrementally from that copy. Stream voices share the mixer's bus, pan, gain and output clock.
