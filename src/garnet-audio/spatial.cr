@@ -127,6 +127,9 @@ module Garnet::Audio
     {gain, cutoff}
   end
 
+  # Coordinates accepted by spatial audio placement APIs.
+  alias PositionLike = Position | Garnet::Math::Vec3
+
   # Places one-shots in shared stereo output. Changing listeners affects new
   # sounds; call `#place` to update playing ones.
   class SpatialMixer
@@ -157,22 +160,50 @@ module Garnet::Audio
     end
 
     # Updates an active voice after moving its source or changing listeners.
-    def place(voice : Voice, *, position : Position | Garnet::Math::Vec3, range : Number = 18.0, gain : Number = 1_f32) : Nil
+    # Optionally applies Doppler pitch shifting (when *doppler* > 0 and velocities
+    # are supplied) and per-voice low-pass occlusion muffling (*occlusion* in `0..1`).
+    def place(voice : Voice, *, position : PositionLike, range : Number = 18.0, gain : Number = 1_f32,
+              velocity : PositionLike? = nil,
+              listener_velocity : PositionLike? = nil,
+              doppler : Number = 0.0, base_pitch : Number = 1_f32,
+              occlusion : Number? = nil) : Nil
       gain = gain.to_f32
       attenuation, pan = mix_at(position, range)
       @mixer.gain(voice, gain * attenuation)
       @mixer.pan(voice, pan)
+      if doppler.to_f64 > 0.0 && (velocity || listener_velocity) && (listener = @listeners.first?)
+        src_vel = velocity || Position.new(0.0, 0.0, 0.0)
+        lis_vel = listener_velocity || Position.new(0.0, 0.0, 0.0)
+        shift = Audio.doppler_pitch(listener.position, lis_vel, position, src_vel, factor: doppler.to_f64)
+        @mixer.pitch(voice, (base_pitch.to_f32 * shift).clamp(0.05_f32, 8_f32))
+      end
+      if occ = occlusion
+        @mixer.occlusion(voice, occ)
+      end
     end
 
     # Plays *sound* placed at *position* for the current listeners.
     #
     # Returns `nil` when inaudible or no voice is free.
-    def play(sound : Sound, *, position : Position | Garnet::Math::Vec3, range : Number = 18.0, bus : Bus = @mixer.master,
-             gain : Number = 1_f32, at : UInt64 = @mixer.sample_clock) : Voice?
+    def play(sound : Sound, *, position : PositionLike, range : Number = 18.0, bus : Bus = @mixer.master,
+             gain : Number = 1_f32, pitch : Number = 1_f32, at : UInt64 = @mixer.sample_clock,
+             velocity : PositionLike? = nil,
+             listener_velocity : PositionLike? = nil,
+             doppler : Number = 0.0, occlusion : Number? = nil) : Voice?
       gain = gain.to_f32
       attenuation, pan = mix_at(position, range)
       return if attenuation.zero? || !@mixer.voice_available?
-      @mixer.play(sound, bus: bus, gain: gain * attenuation, pan: pan, at: at)
+      effective_pitch = pitch.to_f32
+      if doppler.to_f64 > 0.0 && (velocity || listener_velocity) && (listener = @listeners.first?)
+        src_vel = velocity || Position.new(0.0, 0.0, 0.0)
+        lis_vel = listener_velocity || Position.new(0.0, 0.0, 0.0)
+        effective_pitch = (effective_pitch * Audio.doppler_pitch(listener.position, lis_vel, position, src_vel, factor: doppler.to_f64)).clamp(0.05_f32, 8_f32)
+      end
+      voice = @mixer.play(sound, bus: bus, gain: gain * attenuation, pitch: effective_pitch, pan: pan, at: at)
+      if occ = occlusion
+        @mixer.occlusion(voice, occ)
+      end
+      voice
     end
 
     # Plays louder cues first. Pass a lower voice limit for ambient layers.

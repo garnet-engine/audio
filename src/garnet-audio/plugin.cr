@@ -30,6 +30,9 @@ module Garnet::Audio
     Dialogue
   end
 
+  # Stereo peak/RMS meters indexed by `Channel#value`.
+  alias ChannelMeters = StaticArray(BusMeter, 5)
+
   # The world-side audio interface, installed as a resource by `Audio::Plugin`.
   #
   # Every method only records a command, so it is safe and cheap to call from
@@ -53,13 +56,21 @@ module Garnet::Audio
       record Gain, cue : Cue, gain : Float32
       record Pan, cue : Cue, pan : Float32
       record Pitch, cue : Cue, pitch : Float32
-      record Volume, channel : Channel, gain : Float32
+      record Occlusion, cue : Cue, amount : Float32
+      record Volume, channel : Channel, gain : Float32, tween : Tween = Tween.instant
+      record ClockStart, clock : ClockHandle
+      record ClockPause, clock : ClockHandle
+      record ClockStop, clock : ClockHandle
+      record ClockSetSpeed, clock : ClockHandle, speed : ClockSpeed, tween : Tween
+      record ModulatorSet, mod : ModulatorHandle, value : Float64, tween : Tween
       record Send, block : Proc(Engine, Nil)
     end
 
     # A command for the mixer thread, applied by `Engine#apply`.
     alias Command = Op::Play | Op::PlayAt | Op::Place | Op::Listeners | Op::ListenerAt | Op::Stream | Op::Stop |
-                    Op::Gain | Op::Pan | Op::Pitch | Op::Volume | Op::Send
+                    Op::Gain | Op::Pan | Op::Pitch | Op::Occlusion | Op::Volume |
+                    Op::ClockStart | Op::ClockPause | Op::ClockStop | Op::ClockSetSpeed |
+                    Op::ModulatorSet | Op::Send
 
     @pending = [] of Command
     @next_cue = 0_u64
@@ -69,6 +80,8 @@ module Garnet::Audio
     getter sample_clock = 0_u64
     # Reports whether a hardware device is playing.
     getter? device_running = false
+    # Per-channel stereo peak/RMS meters as of the last `Audio` phase.
+    getter channel_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
     # Output sample rate.
     getter sample_rate : Int32
 
@@ -173,11 +186,60 @@ module Garnet::Audio
       @pending << Op::Pitch.new(cue, pitch)
     end
 
-    # Sets the gain of *channel*.
-    def volume(channel : Channel, gain raw_gain : Number) : Nil
+    # Sets per-voice occlusion (`0.0` clear .. `1.0` muffled) of a playing cue.
+    def occlusion(cue : Cue, amount : Number) : Nil
+      occ = amount.to_f32
+      raise ArgumentError.new("Audio occlusion must be within [0, 1]") unless (0_f32..1_f32).includes?(occ)
+      @pending << Op::Occlusion.new(cue, occ)
+    end
+
+    # Sets the gain of *channel* (optionally ramped over *tween*).
+    def volume(channel : Channel, gain raw_gain : Number, tween : Tween = Tween.instant) : Nil
       gain = raw_gain.to_f32
       check_gain(gain)
-      @pending << Op::Volume.new(channel, gain)
+      @pending << Op::Volume.new(channel, gain, tween)
+    end
+
+    # Applies a `MixerSnapshot`'s channel gains (`master`, `music`, `effects`,
+    # `ambience`, `dialogue`) with an optional *tween* ramp.
+    def apply_snapshot(snapshot : MixerSnapshot, tween : Tween = Tween.instant) : Nil
+      snapshot.bus_gains.each do |name, target|
+        if channel = Channel.parse?(name)
+          volume(channel, target, tween)
+        end
+      end
+    end
+
+    # Starts, pauses, stops, or retimes a musical `ClockHandle` on the mixer thread.
+    def start_clock(clock : ClockHandle) : Nil
+      @pending << Op::ClockStart.new(clock)
+    end
+
+    # :ditto:
+    def pause_clock(clock : ClockHandle) : Nil
+      @pending << Op::ClockPause.new(clock)
+    end
+
+    # :ditto:
+    def stop_clock(clock : ClockHandle) : Nil
+      @pending << Op::ClockStop.new(clock)
+    end
+
+    # :ditto:
+    def set_clock_speed(clock : ClockHandle, speed : ClockSpeed, tween : Tween = Tween.instant) : Nil
+      @pending << Op::ClockSetSpeed.new(clock, speed, tween)
+    end
+
+    # Tweens a `TweenerModulator` handle on the mixer thread.
+    def set_modulator(mod : ModulatorHandle, value : Number, tween : Tween = Tween.instant) : Nil
+      val = value.to_f64
+      raise ArgumentError.new("Modulator target must be finite") unless val.finite?
+      @pending << Op::ModulatorSet.new(mod, val, tween)
+    end
+
+    # Returns the latest stereo peak/RMS meter for *channel*.
+    def meter(channel : Channel) : BusMeter
+      @channel_meters[channel.value]
     end
 
     # Runs *block* with the mixer thread's `Engine`, for operations this
@@ -197,7 +259,8 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def report(@stats : PlaybackStats?, @sample_clock : UInt64, @device_running : Bool) : Nil
+    def report(@stats : PlaybackStats?, @sample_clock : UInt64, @device_running : Bool,
+               @channel_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)) : Nil
     end
 
     private def next_cue : Cue
@@ -301,15 +364,28 @@ module Garnet::Audio
       in Output::Op::ListenerAt then add_listener(command.listener)
       in Output::Op::Stream
         stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping)
-      in Output::Op::Stop   then voice(command.cue).try { |voice| @mixer.stop(voice) }
-      in Output::Op::Gain   then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
-      in Output::Op::Pan    then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }
-      in Output::Op::Pitch  then voice(command.cue).try { |voice| @mixer.pitch(voice, command.pitch) }
-      in Output::Op::Volume then @mixer.gain(bus(command.channel), command.gain)
-      in Output::Op::Send   then command.block.call(self)
+      in Output::Op::Stop          then voice(command.cue).try { |voice| @mixer.stop(voice) }
+      in Output::Op::Gain          then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
+      in Output::Op::Pan           then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }
+      in Output::Op::Pitch         then voice(command.cue).try { |voice| @mixer.pitch(voice, command.pitch) }
+      in Output::Op::Occlusion     then voice(command.cue).try { |voice| @mixer.occlusion(voice, command.amount) }
+      in Output::Op::Volume        then @mixer.set_bus_gain(bus(command.channel), command.gain, command.tween)
+      in Output::Op::ClockStart    then @mixer.clock_start(command.clock)
+      in Output::Op::ClockPause    then @mixer.clock_pause(command.clock)
+      in Output::Op::ClockStop     then @mixer.clock_stop(command.clock)
+      in Output::Op::ClockSetSpeed then @mixer.clock_set_speed(command.clock, command.speed, command.tween)
+      in Output::Op::ModulatorSet  then @mixer.set_modulator_value(command.mod, command.value, command.tween)
+      in Output::Op::Send          then command.block.call(self)
       end
     rescue ex
       @finished << OutputError.new(ex.message || ex.class.name)
+    end
+
+    # Snapshots stereo peak/RMS meters for all built-in `Channel` buses.
+    def snapshot_meters : ChannelMeters
+      meters = ChannelMeters.new(BusMeter.new)
+      Channel.each { |channel| meters[channel.value] = @mixer.meter(bus(channel)) }
+      meters
     end
 
     # :nodoc:
@@ -464,7 +540,7 @@ module Garnet::Audio
       block = @block[0, @size]
       @engine.mixer.render(block) if frames > 0
       @recorded.concat(block) if @recording
-      @output.report(nil, @engine.mixer.sample_clock, false)
+      @output.report(nil, @engine.mixer.sample_clock, false, @engine.snapshot_meters)
       block
     end
 
@@ -579,7 +655,7 @@ module Garnet::Audio
           end
         end
         @events.clear
-        @output.report(backend.stats, backend.sample_clock, backend.device_running?)
+        @output.report(backend.stats, backend.sample_clock, backend.device_running?, backend.channel_meters)
       end
     end
 
@@ -594,6 +670,7 @@ module Garnet::Audio
       getter stats : PlaybackStats? = nil
       getter sample_clock = 0_u64
       getter? device_running = false
+      getter channel_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
       @suspended = false
       @interrupted = false
 
@@ -657,6 +734,7 @@ module Garnet::Audio
         end
         headless.advance(commands, {frames, 0}.max)
         @sample_clock = headless.engine.mixer.sample_clock
+        @channel_meters = headless.engine.snapshot_meters
       end
 
       def collect(into : Array(CueFinished | OutputError)) : Nil
@@ -693,6 +771,7 @@ module Garnet::Audio
       @shared_stats : PlaybackStats? = nil
       @shared_clock = 0_u64
       @shared_running = false
+      @shared_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
       @target : Int32
 
       def initialize(@sample_rate : Int32, latency : Time::Span, @period : Time::Span)
@@ -727,6 +806,7 @@ module Garnet::Audio
           @stats = @shared_stats
           @sample_clock = @shared_clock
           @device_running = @shared_running
+          @channel_meters = @shared_meters
         end
       end
 
@@ -794,10 +874,12 @@ module Garnet::Audio
           engine.drain(@overflow)
           publish
           stats = device.try(&.stats)
+          meters = engine.snapshot_meters
           @lock.synchronize do
             @shared_stats = stats
             @shared_clock = engine.mixer.sample_clock
             @shared_running = started
+            @shared_meters = meters
             @wake.wait(@lock, @period) { } if !@closed && @commands.empty?
           end
         end
