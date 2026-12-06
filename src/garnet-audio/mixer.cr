@@ -66,9 +66,12 @@ module Garnet::Audio
       getter gain_param : Parameter
       getter pitch_param : Parameter
       getter pan_param : Parameter
+      getter occlusion_param : Parameter
       property start : UInt64
       property pending_clock : ClockTime?
       property cursor = 0_f64
+      property occ_l = 0_f32
+      property occ_r = 0_f32
 
       def initialize(@sound : Sound, @bus : Int32, @start : UInt64, gain : Float32,
                      pitch : Float32, pan : Float32, @loop_frames : Tuple(Int32, Int32)?,
@@ -76,6 +79,7 @@ module Garnet::Audio
         @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
         @pitch_param = Parameter.new(pitch.to_f64, min: 0.001, max: 64.0)
         @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
+        @occlusion_param = Parameter.new(0.0, min: 0.0, max: 1.0)
       end
 
       def limit : Int32
@@ -898,6 +902,25 @@ module Garnet::Audio
       playback(voice).pan_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
     end
 
+    # Sets per-voice occlusion (`0.0` unobstructed .. `1.0` fully muffled via
+    # low-pass filtering and attenuation).
+    def occlusion(voice : Voice, amount : Number) : Nil
+      occ = amount.to_f32
+      check_occlusion(occ)
+      state = playback(voice)
+      state.occlusion_param.set(occ.to_f64) if state.is_a?(Playback)
+    end
+
+    # Tweens per-voice occlusion (`0.0..1.0`) over *tween*.
+    def set_occlusion(voice : Voice, target : Number, tween : Tween = Tween.instant) : Nil
+      occ = target.to_f32
+      check_owner
+      check_occlusion(occ)
+      validate_tween(tween)
+      state = playback(voice)
+      state.occlusion_param.tween_to(occ.to_f64, tween, @sample_clock, @sample_rate) if state.is_a?(Playback)
+    end
+
     # Returns and clears the pending completion events.
     def drain_events : Array(Completion)
       check_owner
@@ -1070,9 +1093,10 @@ module Garnet::Audio
         current_gain = state.gain_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         current_pan = state.pan_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         current_pitch = state.pitch_param.sample(offset, frame_clock, @clocks, @modulators)
+        current_occ = state.occlusion_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         left = current_gain * (1_f32 - {current_pan, 0_f32}.max)
         right = current_gain * (1_f32 + {current_pan, 0_f32}.min)
-        write_sound_sample(state.sound, cursor, limit, loop_frames, output, offset, left, right)
+        write_sound_sample(state, cursor, limit, loop_frames, output, offset, left, right, current_occ)
         offset += 1
         cursor += current_pitch * rate_ratio
         if cursor >= limit
@@ -1085,9 +1109,11 @@ module Garnet::Audio
       nil
     end
 
-    private def write_sound_sample(sound : Sound, cursor : Float64, limit : Int32,
+    private def write_sound_sample(state : Playback, cursor : Float64, limit : Int32,
                                    loop_frames : Tuple(Int32, Int32)?, output : Slice(Float32),
-                                   offset : Int32, left : Float32, right : Float32) : Nil
+                                   offset : Int32, left : Float32, right : Float32,
+                                   occlusion : Float32) : Nil
+      sound = state.sound
       frame = cursor.to_i
       next_frame = frame + 1
       if next_frame == limit
@@ -1097,8 +1123,21 @@ module Garnet::Audio
       index = offset * 2
       current_left = sound.sample(frame, 0)
       current_right = sound.sample(frame, 1)
-      output[index] += (current_left + (sound.sample(next_frame, 0) - current_left) * fraction) * left
-      output[index + 1] += (current_right + (sound.sample(next_frame, 1) - current_right) * fraction) * right
+      sample_l = current_left + (sound.sample(next_frame, 0) - current_left) * fraction
+      sample_r = current_right + (sound.sample(next_frame, 1) - current_right) * fraction
+      if occlusion > 1e-4_f32
+        occ_gain, cutoff = Audio.occlusion_params(occlusion)
+        alpha = (1.0 - ::Math.exp(-2.0 * ::Math::PI * cutoff / @sample_rate.to_f64)).to_f32.clamp(0_f32, 1_f32)
+        state.occ_l += (sample_l - state.occ_l) * alpha
+        state.occ_r += (sample_r - state.occ_r) * alpha
+        sample_l = state.occ_l * occ_gain
+        sample_r = state.occ_r * occ_gain
+      else
+        state.occ_l = sample_l
+        state.occ_r = sample_r
+      end
+      output[index] += sample_l * left
+      output[index + 1] += sample_r * right
     end
 
     private def mix(state : Streaming, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
@@ -1129,7 +1168,10 @@ module Garnet::Audio
     private def advance_voice_params_silent(state : VoiceState, count : Int32) : Nil
       state.gain_param.advance_silent(count, @sample_clock, @clocks, @modulators)
       state.pan_param.advance_silent(count, @sample_clock, @clocks, @modulators)
-      if state.is_a?(Playback) || state.is_a?(SourcePlayback)
+      if state.is_a?(Playback)
+        state.pitch_param.advance_silent(count, @sample_clock, @clocks, @modulators)
+        state.occlusion_param.advance_silent(count, @sample_clock, @clocks, @modulators)
+      elsif state.is_a?(SourcePlayback)
         state.pitch_param.advance_silent(count, @sample_clock, @clocks, @modulators)
       end
     end
@@ -1137,9 +1179,16 @@ module Garnet::Audio
     private def settle_voice_params(state : VoiceState, finish : UInt64) : Nil
       state.gain_param.settle(finish, @modulators)
       state.pan_param.settle(finish, @modulators)
-      if state.is_a?(Playback) || state.is_a?(SourcePlayback)
+      if state.is_a?(Playback)
+        state.pitch_param.settle(finish, @modulators)
+        state.occlusion_param.settle(finish, @modulators)
+      elsif state.is_a?(SourcePlayback)
         state.pitch_param.settle(finish, @modulators)
       end
+    end
+
+    private def check_occlusion(amount : Float32) : Nil
+      raise ArgumentError.new("Audio occlusion must be within [0, 1]") unless (0_f32..1_f32).includes?(amount)
     end
 
     private def voice_error(state : VoiceState) : String?
