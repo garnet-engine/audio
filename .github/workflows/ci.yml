@@ -40,7 +40,7 @@ jobs:
         run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel 6
 
       - name: Run specs
-        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec -Dpreview_mt -Dexecution_context
 
   windows:
     runs-on: windows-latest
@@ -72,4 +72,4 @@ jobs:
         run: cmake -P native/build.cmake
 
       - name: Run specs
-        run: CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec
+        run: CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec -Dpreview_mt -Dexecution_context

@@ -1,5 +1,6 @@
 require "garnet-runtime"
 require "garnet-jobs/pipeline"
+require "garnet-jobs/owner_thread"
 require "../garnet-audio"
 
 module Garnet::Audio
@@ -688,7 +689,7 @@ module Garnet::Audio
       @stopped = Atomic(Bool).new(false)
       # Completions `@completions` had no room for; mixer thread only.
       @overflow = [] of CueFinished | OutputError
-      @thread : Thread?
+      @thread : Garnet::OwnerThread?
       @shared_stats : PlaybackStats? = nil
       @shared_clock = 0_u64
       @shared_running = false
@@ -696,7 +697,7 @@ module Garnet::Audio
 
       def initialize(@sample_rate : Int32, latency : Time::Span, @period : Time::Span)
         @target = (latency.total_seconds * @sample_rate).ceil.to_i32.clamp(256, 32_768)
-        @thread = Thread.new("garnet-audio") { work }
+        @thread = Garnet::OwnerThread.new("garnet-audio") { work }
       end
 
       # Pushes as many *commands* as fit and keeps the rest, in order, for the
