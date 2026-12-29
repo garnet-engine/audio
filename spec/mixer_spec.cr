@@ -93,6 +93,48 @@ ensure
   file.try &.delete
 end
 
+it "limits streams to a half-open region, including exact block boundaries and repeated seeks" do
+  mixer = Audio::Mixer.new
+  expect_raises(ArgumentError) { Audio::StreamRegion.new(-1, 1) }
+  expect_raises(ArgumentError) { Audio::StreamRegion.new(1, 1) }
+  region = Audio::StreamRegion.new(1, 2)
+  voice = mixer.play_stream(IO::Memory.new(mono_wave), region: region, loop: true)
+  output = Slice(Float32).new(10)
+  mixer.render(output)
+  output.all?(&.==(-0.5_f32)).should be_true
+  expect_raises(ArgumentError) { mixer.seek(voice, 0) }
+  expect_raises(ArgumentError) { mixer.seek(voice, 2) }
+  mixer.seek(voice, 1)
+  mixer.stop(voice, notify: false)
+  clip = Garnet::Content::MemorySource.new(mono_wave)
+  once = mixer.play_stream(clip, region: Audio::StreamRegion.new(0, 1))
+  mixer.render(output[0, 2])
+  output.first.should eq(0.5_f32)
+  mixer.drain_events.should eq([Audio::Completion.new(once, :finished, 6_u64)])
+ensure
+  mixer.try(&.close)
+end
+
+it "applies the same occlusion to streaming and decoded audio across refills" do
+  decoded = Audio::Mixer.new
+  stream = Audio::Mixer.new
+  sound = Audio::Sound.decode(mono_wave)
+  left = decoded.play(sound, loop_frames: {0, 2})
+  right = stream.play_stream(IO::Memory.new(mono_wave), loop: true, buffer_frames: 1)
+  a = Slice(Float32).new(32)
+  b = Slice(Float32).new(32)
+  {0.0, 0.8, 0.0}.each do |amount|
+    decoded.set_occlusion(left, amount, Audio::Tween.linear(0.0002))
+    stream.set_occlusion(right, amount, Audio::Tween.linear(0.0002))
+    decoded.render(a)
+    stream.render(b)
+    b.should eq(a)
+  end
+ensure
+  decoded.try(&.close)
+  stream.try(&.close)
+end
+
 it "streams memory and file content sources through the mixer" do
   mixer = Audio::Mixer.new
   voice = mixer.play_stream(Garnet::Content::MemorySource.new(mono_wave), loop: true, buffer_frames: 1)

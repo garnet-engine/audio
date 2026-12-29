@@ -55,8 +55,14 @@ FLAC, MP3, Ogg Vorbis, Opus, AAC, or M4A files, or pass a `Garnet::Content::Sour
 other sources are read into memory once when the voice starts and decoded
 incrementally from that copy. Stream voices share the mixer's bus, pan, gain and output clock.
 `buffer_frames` bounds each voice's decoded buffer. `seek` uses frames at the
-mixer sample rate, and whole-file looping is available. Pitch and custom loop
-points are available on `Sound` voices. A stream read error emits a `Failed`
+mixer sample rate. Both `Mixer#play_stream` and `Output#stream` accept
+`region: Garnet::Audio::StreamRegion.new(48_000, 96_000)` to play from
+1 s to 2 s at 48 kHz. The start is inclusive and the end exclusive. With
+`loop: true` playback returns to the region start or, without a region, to
+the file start. Seeks are absolute and must stay inside the region. Seeking
+and looping require a seekable source. Codec seek precision can vary.
+Streams support occlusion and its automation. Use decoded `Sound` voices
+for pitch control. A stream read error emits a `Failed`
 completion. Call `mixer.close` on its owner thread to release active decoders.
 
 The optional scene binding supplies listener-relative gain and pan. Platform
