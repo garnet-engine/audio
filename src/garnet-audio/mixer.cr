@@ -30,11 +30,52 @@ module Garnet::Audio
       end
     end
 
+    private class Ducker
+      getter source : Int32
+      getter gain = 1.0
+      @attack : Float64
+      @release : Float64
+
+      def initialize(@source : Int32, config : DuckConfig, rate : Int32)
+        @threshold = 10.0**(config.threshold_db / 20.0)
+        @floor = 10.0**(-config.depth_db / 20.0)
+        @attack = coefficient(config.attack_ms, rate)
+        @release = coefficient(config.release_ms, rate)
+      end
+
+      private def coefficient(ms, rate) : Float64
+        ms.zero? ? 0.0 : ::Math.exp(-1000.0 / (ms * rate))
+      end
+
+      def process(samples, key)
+        index = 0
+        while index < samples.size
+          high = {key[index].abs, key[index + 1].abs}.max >= @threshold
+          target = high ? @floor : 1.0
+          @gain = target + (high ? @attack : @release) * (@gain - target)
+          factor = @gain.to_f32
+          samples[index] *= factor
+          samples[index + 1] *= factor
+          index += 2
+        end
+      end
+    end
+
     private class Group
       getter parent : Int32
       getter gain_param : Parameter
       getter effects = [] of Effect
       getter sends = [] of SendRoute
+      getter detectors = [] of Int32
+      property duck : Ducker?
+
+      # Audio and control edges both determine processing order.
+      def each_target(&)
+        yield @parent if @parent >= 0
+        @sends.each { |route| yield route.target }
+        @detectors.each { |target| yield target }
+      end
+
       property meter : BusMeter = BusMeter.new
       property buffer : Slice(Float32) = Slice(Float32).empty
 
@@ -439,7 +480,7 @@ module Garnet::Audio
     @next_clock = 0_u32
     @next_modulator = 0_u32
     @owner = Thread.current
-    @buses = [Group.new(0, 1_f32)]
+    @buses = [Group.new(-1, 1_f32)]
     @bus_order = [0]
     @voices = {} of Voice => VoiceState
     @clocks = {} of ClockId => Clock
@@ -588,6 +629,38 @@ module Garnet::Audio
       check_bus(bus)
       lookup_modulator(mod)
       @buses[bus.index].gain_param.bind(mod.id, mapping)
+    end
+
+    # Applies gain reduction to *bus* after inserts and before sends.
+    # The source contributes control information only, never extra audio.
+    def set_duck(bus : Bus, source : Bus, config : DuckConfig) : Nil
+      check_owner
+      check_bus(bus)
+      check_bus(source)
+      raise ArgumentError.new("Sidechain creates a bus routing cycle") if creates_cycle?(source.index, bus.index)
+      detach_detector(bus)
+      @buses[source.index].detectors << bus.index
+      @buses[bus.index].duck = Ducker.new(source.index, config, @sample_rate)
+      rebuild_bus_order
+    end
+
+    def clear_duck(bus : Bus) : Nil
+      check_owner
+      check_bus(bus)
+      detach_detector(bus)
+      rebuild_bus_order
+    end
+
+    private def detach_detector(bus)
+      group = @buses[bus.index]
+      group.duck.try { |duck| @buses[duck.source].detectors.delete(bus.index) }
+      group.duck = nil
+    end
+
+    def duck_gain(bus : Bus) : Float32
+      check_owner
+      check_bus(bus)
+      @buses[bus.index].duck.try(&.gain.to_f32) || 1_f32
     end
 
     # --- Aux Send Routing ---
@@ -1002,6 +1075,7 @@ module Garnet::Audio
         group = @buses[bus_idx]
         buf = bus_slices[bus_idx]
         group.effects.each { |effect| effect.process(buf, @sample_rate) }
+        group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: false)
@@ -1243,14 +1317,9 @@ module Garnet::Audio
       while curr = stack.pop?
         next if visited[curr]
         visited[curr] = true
-        group = @buses[curr]
-        if curr > 0
-          return true if group.parent == from_idx
-          stack << group.parent
-        end
-        group.sends.each do |route|
-          return true if route.target == from_idx
-          stack << route.target
+        @buses[curr].each_target do |target|
+          return true if target == from_idx
+          stack << target
         end
       end
       false
@@ -1260,9 +1329,7 @@ module Garnet::Audio
       count = @buses.size
       indegree = Array(Int32).new(count, 0)
       count.times do |bus_idx|
-        group = @buses[bus_idx]
-        indegree[group.parent] += 1 if bus_idx > 0
-        group.sends.each { |route| indegree[route.target] += 1 }
+        @buses[bus_idx].each_target { |target| indegree[target] += 1 }
       end
 
       queue = [] of Int32
@@ -1277,14 +1344,9 @@ module Garnet::Audio
         curr = queue[head]
         head += 1
         order << curr
-        group = @buses[curr]
-        if curr > 0
-          indegree[group.parent] -= 1
-          queue << group.parent if indegree[group.parent] == 0
-        end
-        group.sends.each do |route|
-          indegree[route.target] -= 1
-          queue << route.target if indegree[route.target] == 0
+        @buses[curr].each_target do |target|
+          indegree[target] -= 1
+          queue << target if indegree[target] == 0
         end
       end
       order

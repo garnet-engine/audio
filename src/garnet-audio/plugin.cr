@@ -86,7 +86,22 @@ module Garnet::Audio
     getter sample_rate : Int32
 
     # :nodoc:
-    def initialize(@sample_rate : Int32 = SAMPLE_RATE)
+    @mix : MixerConfig?
+
+    def initialize(@sample_rate : Int32 = SAMPLE_RATE, *, mixer_config : MixerConfig? = nil)
+      if config = mixer_config
+        # Validate before starting a worker and detach from mutable asset arrays.
+        @mix = copy = MixerConfig.from_json(config.to_json_any.clone)
+        probe = Mixer.new(@sample_rate)
+        copy.apply_to(probe)
+      end
+    ensure
+      probe.try(&.close)
+    end
+
+    # :nodoc:
+    def mixer_config : MixerConfig?
+      @mix.try { |config| MixerConfig.from_json(config.to_json_any.clone) }
     end
 
     # Plays *sound* on *channel* and returns its cue. See `Mixer#play`.
@@ -203,11 +218,27 @@ module Garnet::Audio
     # Applies a `MixerSnapshot`'s channel gains (`master`, `music`, `effects`,
     # `ambience`, `dialogue`) with an optional *tween* ramp.
     def apply_snapshot(snapshot : MixerSnapshot, tween : Tween = Tween.instant) : Nil
-      snapshot.bus_gains.each do |name, target|
-        if channel = Channel.parse?(name)
-          volume(channel, target, tween)
+      snapshot.bus_gains.each_value { |gain| check_gain(gain) }
+      if @mix
+        gains = snapshot.bus_gains.dup
+        send(&.apply_mix(gains, tween))
+      else
+        snapshot.bus_gains.each do |name, target|
+          channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
+          volume(channel, target, tween) if channel
         end
       end
+    end
+
+    # Sets a game parameter using the ramp duration saved in the mixer.
+    def mix_parameter(name : String, value : Number) : Nil
+      config = @mix || raise ArgumentError.new("No mixer asset configured")
+      apply_snapshot(config.parameter_snapshot(name, value), config.parameters[name].tween)
+    end
+
+    def blend_snapshots(weights : Hash(String, Float64), tween : Tween = Tween.linear(0.25)) : Nil
+      config = @mix || raise ArgumentError.new("No mixer asset configured")
+      apply_snapshot(config.blend(weights), tween)
     end
 
     # Starts, pauses, stops, or retimes a musical `ClockHandle` on the mixer thread.
@@ -314,11 +345,32 @@ module Garnet::Audio
 
     forward_missing_to @mixer
 
-    def initialize(sample_rate : Int32)
+    @routes = {} of String => Bus
+
+    def initialize(sample_rate : Int32, config : MixerConfig? = nil)
       @mixer = Mixer.new(sample_rate)
       @spatial = SpatialMixer.new(@mixer)
-      @buses[Channel::Master] = @mixer.master
-      Channel.each { |channel| @buses[channel] = @mixer.bus unless channel.master? }
+      @routes = config.apply_to(@mixer) if config
+      @routes["master"] = @mixer.master
+      Channel.each do |channel|
+        key = channel.to_s.underscore
+        route = @routes[key]?
+        route ||= @routes["sfx"]? if channel.effects?
+        @buses[channel] = route || @mixer.bus
+      end
+    end
+
+    def bus(name : String) : Bus
+      @routes[name]? || raise ArgumentError.new("Unknown mixer bus #{name}")
+    end
+
+    # :nodoc:
+    def apply_mix(gains, tween)
+      gains.each do |name, gain|
+        channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
+        target = @routes[name]? || (bus(channel) if channel)
+        @mixer.set_bus_gain(target, gain, tween) if target
+      end
     end
 
     # Returns the bus for *channel*.
@@ -503,7 +555,7 @@ module Garnet::Audio
     @size = 0
 
     def initialize(@output : Output = Output.new)
-      @engine = Engine.new(@output.sample_rate)
+      @engine = Engine.new(@output.sample_rate, @output.mixer_config)
     end
 
     # Runs the commands queued on `#output`, renders *frames* stereo frames
@@ -598,10 +650,11 @@ module Garnet::Audio
     # *latency* is the device queue depth the mixer thread maintains, and
     # *period* how often it wakes to refill.
     def initialize(*, device : Bool? = nil, @sample_rate : Int32 = SAMPLE_RATE,
-                   @latency : Time::Span = 64.milliseconds, @period : Time::Span = 5.milliseconds)
+                   @latency : Time::Span = 64.milliseconds, @period : Time::Span = 5.milliseconds,
+                   mixer_config : MixerConfig? = nil)
       Audio.check_rate(@sample_rate)
       @device = device.nil? ? ENV["GARNET_AUDIO"]? != "off" : device
-      @output = Output.new(@sample_rate)
+      @output = Output.new(@sample_rate, mixer_config: mixer_config)
     end
 
     # Reports whether a mixer thread with a hardware device was requested.
@@ -641,7 +694,7 @@ module Garnet::Audio
     def build(world : World) : Nil
       world.add_resource(@output)
       @device = false if world.resource?(OfflineCapture)
-      @backend = @device ? Threaded.new(@sample_rate, @latency, @period) : Inline.new(@output)
+      @backend = @device ? Threaded.new(@sample_rate, @latency, @period, @output.mixer_config) : Inline.new(@output)
       world.resource(Lifecycle) { Lifecycle.new }.subscribe(world) { |event| @backend.try &.host(event) }
       world.schedule.add(:audio, name: "audio.output") do |w, seconds|
         backend = @backend || next
@@ -774,7 +827,7 @@ module Garnet::Audio
       @shared_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
       @target : Int32
 
-      def initialize(@sample_rate : Int32, latency : Time::Span, @period : Time::Span)
+      def initialize(@sample_rate : Int32, latency : Time::Span, @period : Time::Span, @config : MixerConfig?)
         @target = (latency.total_seconds * @sample_rate).ceil.to_i32.clamp(256, 32_768)
         @thread = Garnet::OwnerThread.new("garnet-audio") { work }
       end
@@ -830,7 +883,7 @@ module Garnet::Audio
       private def work : Nil
         owned = nil.as(Engine?)
         device = nil.as(Device?)
-        owned = engine = Engine.new(@sample_rate)
+        owned = engine = Engine.new(@sample_rate, @config)
         begin
           device = Device.new(@sample_rate, {4096, @target * 2}.max.clamp(256, 65_536))
         rescue ex : Error
