@@ -946,14 +946,33 @@ module Garnet::Audio
       @buses[bus.index].gain_param.ramp_frames(target_f.to_f64, start_frame, frames, @sample_clock, equal_power: equal_power)
     end
 
-    # Applies every bus gain in *snapshot* with a smooth transition ramp.
+    # Apply a snapshot without rebuilding the rack or interrupting playing voices.
     def apply_snapshot(snapshot : MixerSnapshot, buses : Hash(String, Bus),
                        transition : Time::Span = 250.milliseconds) : Nil
+      apply_snapshot(snapshot, buses, Tween.linear(transition))
+    end
+
+    def apply_snapshot(snapshot : MixerSnapshot, buses : Hash(String, Bus), tween : Tween) : Nil
       check_owner
       snapshot.bus_gains.each do |name, target|
         if bus = buses[name]?
-          ramp_bus_gain(bus, target, transition)
+          set_bus_gain(bus, target, tween)
         end
+      end
+      apply_controls(snapshot, buses, tween)
+    end
+
+    # :nodoc:
+    def apply_controls(snapshot : MixerSnapshot, buses : Hash(String, Bus), tween : Tween) : Nil
+      check_owner
+      snapshot.sends.each do |key, gain|
+        set_send_gain(buses[key.bus], buses[key.target], gain, tween)
+      end
+      snapshot.inserts.each do |key, value|
+        EffectConfig.check_control(key, value)
+        rack = effects(buses[key.bus])
+        raise ArgumentError.new("Invalid insert index") unless 0 <= key.index < rack.size
+        rack[key.index].automate(key, value, tween, @sample_clock, @sample_rate)
       end
     end
 
@@ -1192,7 +1211,7 @@ module Garnet::Audio
       @bus_order.each do |bus_idx|
         group = @buses[bus_idx]
         buf = bus_slices[bus_idx]
-        group.effects.each { |effect| effect.process(buf, @sample_rate) }
+        group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators) }
         group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)

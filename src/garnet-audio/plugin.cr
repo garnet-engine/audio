@@ -258,13 +258,15 @@ module Garnet::Audio
       @pending << Op::Volume.new(channel, gain, tween)
     end
 
-    # Applies a `MixerSnapshot`'s channel gains (`master`, `music`, `effects`,
-    # `ambience`, `dialogue`) with an optional *tween* ramp.
+    # Apply channel levels and configured sends and insert controls together.
     def apply_snapshot(snapshot : MixerSnapshot, tween : Tween = Tween.instant) : Nil
       snapshot.bus_gains.each_value { |gain| check_gain(gain) }
-      if @mix
-        gains = snapshot.bus_gains.dup
-        send(&.apply_mix(gains, tween))
+      if mix = @mix
+        mix.validate_controls(snapshot)
+        state = snapshot.detached
+        send(&.apply_mix(state, tween))
+      elsif !snapshot.sends.empty? || !snapshot.inserts.empty?
+        raise ArgumentError.new("Snapshot controls require a mixer asset")
       else
         snapshot.bus_gains.each do |name, target|
           channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
@@ -419,12 +421,13 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def apply_mix(gains, tween)
-      gains.each do |name, gain|
+    def apply_mix(snapshot, tween)
+      snapshot.bus_gains.each do |name, gain|
         channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
         target = @routes[name]? || (bus(channel) if channel)
         @mixer.set_bus_gain(target, gain, tween) if target
       end
+      @mixer.apply_controls(snapshot, @routes, tween)
     end
 
     # Returns the bus for *channel*.

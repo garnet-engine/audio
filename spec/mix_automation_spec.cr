@@ -20,6 +20,75 @@ module MixAutomationSpec
   end
 
   describe A::MixerConfig do
+    it "moves a pre-fader send and insert with one curved transition in game audio" do
+      config = A::MixerConfig.from_json(<<-JSON)
+        {"version":1,"buses":[{"name":"return"},{"name":"sfx","gain":0,
+         "sends":[{"target":"return","pre_fader":true,"gain":0}],
+         "effects":[{"type":"volume","params":{"gain":1}}]}],
+         "snapshots":{"dry":{"name":"dry","bus_gains":{}},
+                      "wet":{"name":"wet","bus_gains":{},
+                        "sends":[{"bus":"sfx","target":"return","gain":1}],
+                        "inserts":[{"bus":"sfx","index":0,"type":"volume","param":"gain","value":0.5}]}},
+         "parameters":{"water":{"from":"dry","to":"wet","transition_ms":10,"curve":"ease_in"}}}
+        JSON
+      output = A::Output.new(mixer_config: A::MixerConfig.from_json(config.to_json))
+      player = A::Headless.new(output)
+      output.play(MixAutomationSpec.tone(2048))
+      output.mix_parameter("water", 1)
+      player.render(240).first.should eq(0)
+      player.render(240).first.should be_close(0.5 * 0.25 * 0.875, 1e-6)
+      player.render(1).first.should be_close(0.25, 1e-6)
+      output.blend_snapshots({"dry" => 1.0, "wet" => 1.0}, A::Tween.instant)
+      player.render(1).first.should be_close(0.5 * 0.5 * 0.75, 1e-6)
+    ensure
+      player.try(&.engine.mixer.close)
+    end
+
+    it "captures every live insert dial, including defaults and master controls, and rejects bad targets" do
+      rack = A::EffectConfig::CONTROLS.keys.map { |kind| A::EffectConfig.new(kind) }
+      config = A::MixerConfig.new(master_effects: rack)
+      snap = config.capture_snapshot("All")
+      snap.inserts.size.should eq(43)
+      mixer = A::Mixer.new
+      buses = config.apply_to(mixer)
+      mixer.apply_snapshot(snap, buses, A::Tween.instant)
+      snap.inserts.each do |key, value|
+        mixer.effects(mixer.master)[key.index].control_value(key.param).should be_close(value, 1e-6)
+      end
+      broken = snap.detached
+      broken.inserts[A::InsertTarget.new("master", -1, "reverb", "mix")] = 0.1
+      expect_raises(ArgumentError) { config.validate_controls(broken) }
+      broken = snap.detached
+      broken.inserts[A::InsertTarget.new("master", 0, "reverb", "mix")] = 1.1
+      expect_raises(ArgumentError) { config.validate_controls(broken) }
+      expect_raises(ArgumentError) { A::MixParameter.new("a", "b", curve: "bounce") }
+    ensure
+      mixer.try(&.close)
+    end
+
+    it "preserves insert state and renders identical ramps across arbitrary block boundaries" do
+      config = A::MixerConfig.new(master_effects: [A::EffectConfig.new("delay", {"delay_seconds" => JSON::Any.new(0.001), "mix" => JSON::Any.new(0.0)})])
+      renders = [[160], [3, 24, 35, 1, 97]].map do |blocks|
+        mixer = A::Mixer.new
+        buses = config.apply_to(mixer)
+        mixer.play(MixAutomationSpec.tone(1))
+        mixer.render(Slice(Float32).new(2, 0_f32))
+        wet = config.capture_snapshot("Wet")
+        wet.inserts[A::InsertTarget.new("master", 0, "delay", "mix")] = 1.0
+        mixer.apply_snapshot(wet, buses, A::Tween.linear(0.002))
+        samples = Slice(Float32).new(320, 0_f32)
+        pos = 0
+        blocks.each do |size|
+          mixer.render(samples[pos, size * 2])
+          pos += size * 2
+        end
+        mixer.close
+        samples
+      end
+      renders.first.should eq(renders.last)
+      renders.first[94].should be_close(0.5 * 47 / 96, 1e-6)
+    end
+
     it "normalizes snapshot weights and fills missing values from the authored base mix" do
       config = A::MixerConfig.from_json(MixAutomationSpec.config.to_json)
       mixed = config.blend({"calm" => 1.0, "battle" => 3.0})
