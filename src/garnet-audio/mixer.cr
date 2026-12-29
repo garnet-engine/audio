@@ -1037,6 +1037,16 @@ module Garnet::Audio
       @patterns.delete(run)
     end
 
+    # Update the queue only when the deadline moved. During an observer
+    # callback the run is already dequeued and render will reinsert it.
+    # :nodoc:
+    def retime_pattern(run : BankPlayback, &) : Nil
+      check_owner
+      before = run.next_frame
+      yield
+      enqueue_pattern(run) if before != run.next_frame && @patterns.delete(run)
+    end
+
     # Keep equal deadlines in registration order for deterministic limits.
     private def enqueue_pattern(run)
       index = @patterns.index { |other| other.next_frame > run.next_frame } || @patterns.size

@@ -42,6 +42,91 @@ module BankPatternSpec
   end
 
   describe Pattern do
+    it "round trips intensity endpoints, interpolates and rejects invalid curves" do
+      dynamics = A::BankDynamics.new(0.1, gain_from: 0.4, pitch_to: 1.5, curve: "ease_in")
+      preset = Pattern.new(interval: 0.5, dynamics: dynamics)
+      loaded = A::SfxBank.from_json(bank(preset).to_json).groups["tap"].pattern
+      loaded.should eq(preset)
+      point = preset.at(0.5)
+      point.interval.should be_close(0.4, 1e-8)
+      point.gain.should be_close(0.55, 1e-6)
+      point.pitch.should eq(1.125)
+      expect_raises(ArgumentError) { preset.at(Float64::NAN) }
+      expect_raises(ArgumentError) { preset.copy_with(dynamics: dynamics.copy_with(interval: 0.0)).validate }
+      expect_raises(ArgumentError) { preset.copy_with(dynamics: dynamics.copy_with(curve: "bad")).validate }
+      expect_raises(ArgumentError) { preset.copy_with(dynamics: dynamics.copy_with(gain_to: -0.2)).validate }
+    end
+
+    it "preserves interval phase, reorders queued runs and keeps cue controls independent" do
+      mixer = A::Mixer.new
+      preset = Pattern.new(2, 0.4, dynamics: A::BankDynamics.new(0.1, pitch_to: 1.5, gain_to: 0.5))
+      player = A::SfxBankPlayer.new(bank(preset), sounds, mixer)
+      slow = player.start_pattern("tap", Pattern.new(2, 0.25))
+      fast = player.start_pattern("tap")
+      render(mixer, 4800)
+      fast.intensity = 1.0
+      fast.next_frame.should eq(8400)
+      slow.next_frame.should eq(12000)
+      render(mixer, 3600)
+      fast.attempts.should eq(1)
+      render(mixer, 1).first.should eq(0.125)
+      fast.attempts.should eq(2)
+      slow.attempts.should eq(1)
+      render(mixer, 3600).last.should eq(0.5)
+      expect_raises(ArgumentError) { fast.intensity = -1.0 }
+    end
+
+    it "keeps the jitter draw and remaining phase through repeated changes" do
+      mixer = A::Mixer.new
+      settings = Pattern.new(3, 0.4, jitter: 0.25, seed: 901_i64, dynamics: A::BankDynamics.new(0.1))
+      player = A::SfxBankPlayer.new(bank(settings), sounds, mixer)
+      run = player.start_pattern("tap")
+      original = run.next_frame
+      render(mixer, 1700)
+      run.intensity = 1.0
+      shorter = run.next_frame
+      shorter.to_i.should be_close(1700 + (original - 1700) / 4, 1)
+      run.intensity = 0.0
+      run.next_frame.should eq(original)
+      run.intensity = 1.0
+      render(mixer, 500)
+      run.intensity = 0.0
+      run.next_frame.to_i.should be_close(original.to_i - 1500, 1)
+    ensure
+      mixer.try(&.close)
+    end
+
+    it "keeps a delayed start and the sounding clip intact when changing a gap" do
+      mixer = A::Mixer.new
+      preset = Pattern.new(3, 0.2, after_clip: true, delay: 0.1, dynamics: A::BankDynamics.new(0.0))
+      player = A::SfxBankPlayer.new(bank(preset), sounds, mixer)
+      run = player.start_pattern("tap", intensity: 1.0)
+      run.intensity = 0.0
+      run.next_frame.should eq(4800)
+      render(mixer, 4900)
+      run.intensity = 1.0
+      run.next_frame.should eq(5040)
+      render(mixer, 141).last.should eq(0.5)
+      run.stop
+      run.intensity = 0.0
+      render(mixer, 12000)
+      run.attempts.should eq(2)
+    end
+
+    it "applies gameplay intensity to the first voice and future triggers on a live cue" do
+      game = A::Headless.new
+      preset = Pattern.new(2, 0.4, dynamics: A::BankDynamics.new(0.1, gain_from: 0.5, pitch_to: 0.5))
+      cue = game.output.play_pattern(bank(preset), sounds, "tap", intensity: 1.0)
+      game.render(480).last.should eq(0.25)
+      game.output.pattern_intensity(cue, 0.0)
+      game.render(17280).max.should eq(0)
+      game.render(320).first.should eq(0.25)
+      game.events.should eq([A::CueFinished.new(cue, :finished)])
+      expect_raises(ArgumentError) { game.output.pattern_intensity(cue, 1.1) }
+    ensure
+      game.try(&.close)
+    end
+
     it "round trips group timing without making manual triggers repeat" do
       preset = Pattern.new(3, 0.5, 0.2, true, 123_i64, 0.1)
       loaded = A::SfxBank.from_json(bank(preset).to_json)

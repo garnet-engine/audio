@@ -207,12 +207,12 @@ module Garnet::Audio
     # altering the bank. The observer runs synchronously on the mixer owner.
     def start_pattern(group_name : String, pattern : BankPattern? = nil, *,
                       parameters : Hash(String, String) = {} of String => String,
-                      observer : Proc(BankAttempt, Nil)? = nil) : BankPlayback
+                      observer : Proc(BankAttempt, Nil)? = nil, intensity : Float64 = 0.0) : BankPlayback
       group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       settings = pattern || group.pattern || raise ArgumentError.new("No pattern saved for #{group_name}")
       settings.validate
       group.entries.each { |entry| @sounds.fetch(entry.sound) { raise ArgumentError.new("Missing sound #{entry.sound}") } }
-      run = BankPlayback.new(self, @mixer, @sounds, group_name, settings, parameters.dup, observer)
+      run = BankPlayback.new(self, @mixer, @sounds, group_name, settings, parameters.dup, observer, intensity)
       @mixer.schedule_pattern(run, @buses[group.bus]? || @mixer.master)
       run
     end
@@ -225,7 +225,7 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def attempt(group_name, parameters, gain_scale, pan, rng, *, notify : Bool) : BankPlayResult?
+    def attempt(group_name, parameters, gain_scale, pan, rng, *, notify : Bool, pitch_scale : Float32 = 1_f32) : BankPlayResult?
       group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       @last_skip = nil
       state = @states[group_name] ||= GroupState.new
@@ -246,7 +246,7 @@ module Garnet::Audio
       bus = @buses[group.bus]? || @mixer.master
 
       gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter, rng).clamp(0_f32, 1_f32)
-      pitch = apply_jitter(group.pitch * entry.pitch, group.pitch_jitter, rng).clamp(0.1_f32, 4.0_f32)
+      pitch = apply_jitter(group.pitch * entry.pitch * pitch_scale, group.pitch_jitter, rng).clamp(0.1_f32, 4.0_f32)
 
       voice = @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan, notify: notify)
       state.last_index = entry_idx

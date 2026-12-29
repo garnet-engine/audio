@@ -249,7 +249,10 @@ example plays an indefinite sequence of footsteps on the effects bus.
       "switch_cases": {"grass": 0, "rock": 1},
       "entries": [{"sound": "grass.wav"}, {"sound": "rock.wav"}],
       "pattern": {"count": 0, "interval": 0.4, "jitter": 0.05,
-                  "after_clip": false, "delay": 0.1, "seed": 42}
+                  "after_clip": false, "delay": 0.1, "seed": 42,
+                  "dynamics": {"interval": 0.2, "curve": "smooth",
+                               "gain_from": 0.6, "gain_to": 1,
+                               "pitch_from": 0.95, "pitch_to": 1.1}}
     }
   }
 }
@@ -260,7 +263,9 @@ the game's `Audio::Output`. The cue covers the whole run, including the
 last clip. The ordinary `SfxBankPlayer#trigger` still plays just once.
 
 ```crystal
-steps = output.play_pattern(bank, sounds, "step", parameters: {"ground" => "grass"})
+steps = output.play_pattern(bank, sounds, "step", parameters: {"ground" => "grass"}, intensity: 0.0)
+# As movement speed changes, update this cue without starting another one.
+output.pattern_intensity(steps, 0.75)
 # On a change of terrain
 output.pattern_parameter(steps, "ground", "rock")
 # When the character stops
@@ -274,6 +279,18 @@ output.stop(steps)
 - `jitter` ranges from 0 to 0.9 and scales the interval symmetrically.
   A seed makes timing and variation choices reproducible from a fresh
   player. Omit it for a different run each time.
+- Optional `dynamics` maps intensity from 0 to 1. At 0 the interval is
+  the base pattern's interval, at 1 it is `dynamics.interval`. Both use
+  the same limits. Choose `linear` (default), `smooth`, `ease_in` or
+  `ease_out`. Gain (0–1) and pitch (0.1–4) endpoints default to 1.
+  They multiply group and entry values before jitter and clamping.
+  Use `pattern.at(0.5)` to inspect the midpoint.
+- The change takes effect when the mixer processes the command. The next
+  trigger retains the fraction of the interval already elapsed and the
+  current random timing offset. A start delay or playing clip keeps its
+  length. With `after_clip`, only the gap changes. Each new voice takes
+  its gain and pitch at trigger time. On the mixer thread, set
+  `run.intensity = 0.75` on the result of `SfxBankPlayer#start_pattern`.
 - `count` is 1–128 attempts, default 8. Zero loops until stopped.
   Cooldowns and voice limits consume attempts. A skipped gapless
   trigger retries after 5 ms when more attempts remain.
