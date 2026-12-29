@@ -96,8 +96,7 @@ require "./garnet-audio/spatial"
 require "./garnet-audio/variation_bank"
 require "./garnet-audio/adaptive_music"
 
-Garnet::Content::Importer.register(
-  Garnet::Content::Importer.loader("sound", [".wav", ".aiff", ".aif", ".caf", ".flac", ".mp3", ".ogg", ".opus", ".aac", ".m4a"], Garnet::Audio::Sound))
+Garnet::Content::Importer.register(Garnet::Audio::SoundImporter.new)
 Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("mixer", [".mixer.json"], Garnet::Audio::MixerConfig))
 Garnet::Content::Importer.register(

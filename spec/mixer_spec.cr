@@ -93,6 +93,21 @@ ensure
   file.try &.delete
 end
 
+it "validates long streams on import without raising the in-memory sound limit" do
+  recording = Audio::Recording.new(8000, 1)
+  recording.append(Slice(Float32).new(61 * 8000, 0.25_f32))
+  file = IO::Memory.new
+  recording.write_wav(file)
+  source = Garnet::Content::MemorySource.new(file.to_slice)
+  importer = Garnet::Content::Importer.default?("sound") || fail "Missing sound importer"
+  output = IO::Memory.new
+  importer.import(source, importer.default_settings, output)
+  output.to_slice.should eq(file.to_slice)
+  expect_raises(Audio::Error) { Audio::Sound.load(source) }
+  invalid = Garnet::Content::MemorySource.new(Bytes[1, 2, 3])
+  expect_raises(Audio::Error) { importer.import(invalid, importer.default_settings, IO::Memory.new) }
+end
+
 it "limits streams to a half-open region, including exact block boundaries and repeated seeks" do
   mixer = Audio::Mixer.new
   expect_raises(ArgumentError) { Audio::StreamRegion.new(-1, 1) }

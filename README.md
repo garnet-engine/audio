@@ -22,7 +22,10 @@ read one from a `Garnet::Content::Source` with `Sound.load(source)`.
 `Sound#samples` is a read-only view of its interleaved stereo samples. Requiring
 the shard registers a default `"sound"` importer for `.wav`, `.aiff`, `.aif`,
 `.caf`, `.flac`, `.mp3`, `.ogg`, `.opus`, `.aac`, and `.m4a`
-(see [content](../content/README.md#default-importers)). A `Mixer`
+(see [content](../content/README.md#default-importers)). It validates the
+audio in blocks and preserves the original encoded file for streaming.
+`Sound.load` still defaults to a maximum of 2,880,000 decoded frames
+(60 seconds at 48 kHz). Use `play_stream` for longer recordings. A `Mixer`
 plays sounds on nested gain buses and supports stop, seek, pitch, pan, loop
 points and sample-clock scheduling. Loop bounds are zero-based source frame
 indices with an exclusive end. `render` advances the output sample clock and
