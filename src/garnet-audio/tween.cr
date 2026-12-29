@@ -218,9 +218,12 @@ module Garnet::Audio
         end
         progress = (frame - @start_frame).to_f64 / @duration_frames.to_f64
         if @equal_power
-          fade_out = ::Math.cos(progress * ::Math::PI * 0.5)
+          # Interpolate power within a stem. Summing two correlated copies
+          # would boost a shared, unchanged stem by 3 dB at the midpoint.
+          return @start_value if @start_value == @target_value
           fade_in = ::Math.sin(progress * ::Math::PI * 0.5)
-          @start_value * fade_out + @target_value * fade_in
+          a = @start_value * @start_value
+          ::Math.sqrt((a + (@target_value * @target_value - a) * fade_in * fade_in).clamp(0.0, 1.0))
         else
           eased = @easing.apply(progress)
           @start_value + (@target_value - @start_value) * eased
@@ -253,6 +256,7 @@ module Garnet::Audio
 
     getter value : Float64
     @active_tween : ActiveTween? = nil
+    @next_ramp : ActiveTween? = nil
     @pending_clock : PendingClockTween? = nil
     @binding : ModulatorBinding? = nil
     @min : Float64?
@@ -272,6 +276,7 @@ module Garnet::Audio
 
     def set(target : Float64) : Nil
       @value = clamp_value(target)
+      @next_ramp = nil
       @active_tween = nil
       @pending_clock = nil
       @binding = nil
@@ -280,6 +285,7 @@ module Garnet::Audio
     def bind(modulator_id : ModulatorId, mapping : ModulatorMapping) : Nil
       @active_tween = nil
       @pending_clock = nil
+      @next_ramp = nil
       @binding = ModulatorBinding.new(modulator_id, mapping)
     end
 
@@ -292,11 +298,23 @@ module Garnet::Audio
       clamped = clamp_value(target)
       @binding = nil
       @pending_clock = nil
-      if duration_frames == 0_u64 && start_frame <= current_frame
+      # Replace queued changes, but let an audible fade run up to the
+      # new boundary. This stays bounded even when gameplay retargets rapidly.
+      @next_ramp = nil
+      if (prior = @active_tween) && prior.start_frame < current_frame && start_frame > current_frame
+        @next_ramp = ActiveTween.new(start_frame, duration_frames, prior.value_at(start_frame), clamped, Easing.linear, equal_power)
+      elsif duration_frames == 0_u64 && start_frame <= current_frame
         @value = clamped
         @active_tween = nil
       else
         @active_tween = ActiveTween.new(start_frame, duration_frames, @value, clamped, Easing.linear, equal_power)
+      end
+    end
+
+    private def advance_ramp(frame : UInt64) : Nil
+      if (queued = @next_ramp) && frame >= queued.start_frame
+        @active_tween = queued
+        @next_ramp = nil
       end
     end
 
@@ -305,6 +323,7 @@ module Garnet::Audio
       @binding = nil
       @pending_clock = nil
       @active_tween = nil
+      @next_ramp = nil
       duration_frames = (tween.duration * sample_rate).round.to_u64
 
       case tween.start_time.kind
@@ -329,10 +348,11 @@ module Garnet::Audio
         return sample_modulator(binding, frame_idx, modulators)
       end
       check_pending_clock(frame_idx, frame_clock, clocks)
+      advance_ramp(frame_clock)
       if tween = @active_tween
         val = clamp_value(tween.value_at(frame_clock))
         @value = val
-        @active_tween = nil if tween.finished?(frame_clock)
+        @active_tween = nil if @next_ramp.nil? && tween.finished?(frame_clock)
         return val
       end
       @value
@@ -346,9 +366,10 @@ module Garnet::Audio
         end
         return
       end
+      advance_ramp(finish)
       if tween = @active_tween
         @value = clamp_value(tween.value_at(finish))
-        @active_tween = nil if tween.finished?(finish)
+        @active_tween = nil if @next_ramp.nil? && tween.finished?(finish)
       end
     end
 

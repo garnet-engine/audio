@@ -1,5 +1,6 @@
 require "json"
 require "./mixer"
+require "./music_transition"
 
 module Garnet::Audio
   # One synchronized looping stem inside an `AdaptiveMusic` track (`garnet-adaptive-music-v1`).
@@ -57,11 +58,13 @@ module Garnet::Audio
     getter stems : Array(MusicStem)
     getter states : Hash(String, MusicState)
     getter initial_state : String
+    getter transitions : Array(MusicTransition)
 
     def initialize(@bpm : Float64, @beats_per_bar : Int32 = 4, @bus : String = "music",
                    @stems : Array(MusicStem) = [] of MusicStem,
                    @states : Hash(String, MusicState) = {} of String => MusicState,
-                   @initial_state : String = "default")
+                   @initial_state : String = "default",
+                   @transitions : Array(MusicTransition) = [] of MusicTransition)
       raise ArgumentError.new("BPM must be > 0") unless @bpm.finite? && @bpm > 0.0
       raise ArgumentError.new("beats_per_bar must be > 0") unless @beats_per_bar > 0
       raise ArgumentError.new("AdaptiveMusic requires at least one stem") if @stems.empty?
@@ -72,11 +75,26 @@ module Garnet::Audio
       unless @states.has_key?(@initial_state)
         raise ArgumentError.new("Initial music state #{@initial_state} is not defined")
       end
+      pairs = Set(Tuple(String, String)).new
+      @transitions.each do |rule|
+        rule.validate(@states, stem_names)
+        raise ArgumentError.new("Duplicate transition #{rule.from} → #{rule.to}") unless pairs.add?({rule.from, rule.to})
+      end
       @states.each_value do |state|
         state.stem_gains.each_key do |stem_name|
           raise ArgumentError.new("Music state #{state.name} references unknown stem #{stem_name}") unless stem_names.includes?(stem_name)
         end
       end
+    end
+
+    # A destination override wins over a source override at equal specificity.
+    def transition(from : String, to : String) : MusicTransition
+      [{from, to}, {"*", to}, {from, "*"}, {"*", "*"}].each do |pair|
+        if match = @transitions.find { |rule| {rule.from, rule.to} == pair }
+          return match
+        end
+      end
+      MusicTransition.new(from, to)
     end
 
     def frames_per_beat(sample_rate : Int32) : Float64
@@ -99,6 +117,7 @@ module Garnet::Audio
         "stems"         => JSON::Any.new(@stems.map(&.to_json_any)),
         "states"        => JSON::Any.new(raw_states),
         "initial_state" => JSON::Any.new(@initial_state),
+        "transitions"   => JSON::Any.new(@transitions.map(&.to_json_any)),
       })
     end
 
@@ -116,7 +135,12 @@ module Garnet::Audio
       stems = parse_stems(obj["stems"]?)
       states = parse_states(obj["states"]?)
       initial = obj["initial_state"]?.try(&.as_s?) || states.first_key? || "default"
-      new(bpm, bpb, bus, stems, states, initial)
+      rules = [] of MusicTransition
+      if raw = obj["transitions"]?
+        items = raw.as_a? || raise ArgumentError.new("Music transitions must be an array")
+        rules = items.map { |item| MusicTransition.from_json_any(item) }
+      end
+      new(bpm, bpb, bus, stems, states, initial, rules)
     end
 
     private def self.validate_header(obj : Hash(String, JSON::Any)) : Nil
@@ -145,13 +169,19 @@ module Garnet::Audio
   end
 
   # Plays all stems of an `AdaptiveMusic` track sample-accurately in lockstep
-  # and schedules bar-quantized equal-power crossfades between states.
+  # and schedules crossfades and one-shot accents on the same sample clock.
   class AdaptiveMusicPlayer
     getter music : AdaptiveMusic
     getter current_state : String
     getter start_frame : UInt64 = 0_u64
     getter? playing : Bool = false
     getter voices = {} of String => Voice
+    getter transition_frame : UInt64?
+    getter fade_frames = 0_u64
+    getter accent_frame : UInt64?
+    getter accent_voice : Voice?
+    @prior_state : String?
+    @accents = [] of Voice
 
     @sounds : Hash(String, Sound)
     @mixer : Mixer
@@ -174,6 +204,9 @@ module Garnet::Audio
         @voices[stem.name] = voice
       end
       @playing = true
+    rescue ex
+      stop
+      raise ex
     end
 
     def stop : Nil
@@ -181,42 +214,108 @@ module Garnet::Audio
         @mixer.stop(voice, notify: false) if @mixer.active?(voice)
       end
       @voices.clear
+      @accents.each { |voice| @mixer.stop(voice, notify: false) if @mixer.active?(voice) }
+      @accents.clear
+      @accent_voice = nil
+      @accent_frame = nil
+      @transition_frame = nil
+      @fade_frames = 0_u64
+      @prior_state = nil
       @playing = false
     end
 
-    # Schedules a bar-quantized equal-power crossfade to *state_name*.
-    # Returns `{transition_start_frame, duration_frames}` so callers/tests can
-    # inspect the exact sample alignment.
-    def transition_to(state_name : String, *, quantize_bars : Int32 = 1,
-                      crossfade_beats : Float64 = 2.0) : Tuple(UInt64, UInt64)
-      state = @music.states[state_name]? || raise ArgumentError.new("Unknown music state #{state_name}")
-      raise ArgumentError.new("quantize_bars must be >= 0") if quantize_bars < 0
-      raise ArgumentError.new("crossfade_beats must be >= 0") if crossfade_beats < 0.0
+    # current_state is the requested target for compatibility. A second
+    # request before the boundary resolves against the still-audible state.
+    def source_state : String
+      pending? ? (@prior_state || @current_state) : @current_state
+    end
 
-      start_at = next_bar_frame(quantize_bars)
-      duration = (@music.frames_per_beat(@mixer.sample_rate) * crossfade_beats).round.to_u64
+    def pending? : Bool
+      @transition_frame.try { |frame| frame > @mixer.sample_clock } || false
+    end
+
+    # Explicit keyword arguments override the corresponding asset settings.
+    def transition_to(state_name : String, *, quantize_bars : Int32? = nil,
+                      crossfade_beats : Float64? = nil) : Tuple(UInt64, UInt64)
+      state = @music.states[state_name]? || raise ArgumentError.new("Unknown music state #{state_name}")
+      source = source_state
+      rule = @music.transition(source, state_name)
+      duration = beat_frames(crossfade_beats || rule.fade_beats)
+      lead = beat_frames(rule.lead_beats)
+      start_at = boundary(rule, quantize_bars, lead)
+      raise ArgumentError.new("Fade exceeds the sample clock") if duration > UInt64::MAX - start_at
 
       if @playing
+        schedule_accent(rule.accent, start_at - lead)
         @music.stems.each do |stem|
           voice = @voices[stem.name]? || next
           next unless @mixer.active?(voice)
           target_gain = ((state.stem_gains[stem.name]? || 0_f32) * stem.gain).clamp(0_f32, 1_f32)
-          @mixer.ramp_voice_gain(voice, target_gain, start_frame: start_at, duration_frames: duration, equal_power: true)
+          @mixer.ramp_voice_gain(voice, target_gain, start_frame: start_at, duration_frames: duration, equal_power: rule.curve == "equal_power")
         end
+        @prior_state = source
+        @transition_frame = start_at
+        @fade_frames = duration
       end
       @current_state = state_name
       {start_at, duration}
     end
 
-    # Exact sample frame of the next bar boundary (`quantize_bars == 0` means now).
+    private def schedule_accent(name, at)
+      sound = name ? (@sounds[name]? || raise ArgumentError.new("Music accent #{name} is not loaded")) : nil
+      if pending? && (prior = @accent_voice) && @mixer.active?(prior)
+        @mixer.stop(prior, notify: false)
+      end
+      @accents.select! { |voice| @mixer.active?(voice) }
+      voice = sound ? @mixer.play(sound, bus: @bus, at: at) : nil
+      @accent_frame = voice ? at : nil
+      @accent_voice = voice
+      @accents << voice if voice
+    end
+
+    private def beat_frames(beats)
+      frames = beats * @music.frames_per_beat(@mixer.sample_rate)
+      raise ArgumentError.new("Invalid beat duration") unless frames.finite? && frames >= 0 && frames < UInt64::MAX.to_f64
+      frames.round.to_u64
+    end
+
     def next_bar_frame(quantize_bars : Int32 = 1) : UInt64
-      now = @mixer.sample_clock
-      return now if quantize_bars == 0 || !@playing || now <= @start_frame
-      bar_frames = @music.frames_per_bar(@mixer.sample_rate) * quantize_bars.to_u64
-      return now if bar_frames == 0_u64
-      elapsed = now - @start_frame
-      remainder = elapsed % bar_frames
-      remainder == 0_u64 ? now : now + (bar_frames - remainder)
+      boundary(MusicTransition.new("*", "*"), quantize_bars, 0_u64)
+    end
+
+    private def boundary(rule, bars, lead)
+      raise ArgumentError.new("quantize_bars must be >= 0") if bars && bars < 0
+      return @mixer.sample_clock unless @playing
+      earliest = {@mixer.sample_clock, @start_frame}.max + lead
+      beat = @music.frames_per_beat(@mixer.sample_rate)
+      period = if bars
+                 beat * @music.beats_per_bar * bars
+               else
+                 grid_period(rule, beat)
+               end
+      return earliest if period == 0
+      # Round the absolute boundary once. Accumulating a rounded beat length
+      # drifts at fractional tempos and can skip a boundary when re-queued.
+      elapsed = earliest - @start_frame
+      index = (elapsed / period).floor
+      offset = (index * period).round
+      offset = ((index + 1) * period).round if offset < elapsed
+      @start_frame + offset.to_u64
+    rescue OverflowError
+      raise ArgumentError.new("Transition exceeds the sample clock")
+    end
+
+    private def grid_period(rule, beat)
+      case rule.grid
+      when "now"      then 0.0
+      when "division" then beat / rule.count
+      when "beat"     then beat * rule.count
+      when "loop"
+        stem = @music.stems.find! { |item| item.name == rule.anchor }
+        clip = @sounds[stem.sound]
+        clip.frames.to_f64 * @mixer.sample_rate / clip.sample_rate * rule.count
+      else beat * @music.beats_per_bar * rule.count
+      end
     end
   end
 end

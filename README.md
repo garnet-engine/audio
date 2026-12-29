@@ -233,6 +233,41 @@ the mixer thread.
   `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
   lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
 
+### Schedule interactive music
+
+A music asset can include a `transitions` array. For example, this pair
+brings in combat on a bar boundary, with a drum pickup half a beat earlier.
+Other destinations use a one-beat linear fade at the next beat.
+
+```json
+[
+  {"from":"explore","to":"combat","grid":"bar","count":1,
+   "accent":"fill.wav","lead_beats":0.5,"fade_beats":2,"curve":"equal_power"},
+  {"from":"*","to":"*","grid":"beat","fade_beats":1,"curve":"linear"}
+]
+```
+
+Load stem and accent sounds into the player's sound table keyed by their
+authored paths. Start the player and call `player.transition_to("combat")`
+on the mixer owner. It returns the scheduled frame and fade duration in
+frames. Continue draining mixer completion events for one-shot accents.
+
+- Matching order is exact pair, any source to this destination, this source
+  to any destination, then the global rule. Missing rules retain the
+  one-bar grid and two-beat equal-power fade. The `quantize_bars` and
+  `crossfade_beats` keywords override the respective asset settings.
+- `grid` supports `now`, `division` (one beat divided by `count`), `beat`,
+  `bar` and `loop`. The last three use intervals of `count` units, from 1
+  to 1024. For `loop`, set `anchor` to a stem name. Its decoded duration
+  determines the boundary. All stems keep running at their own loop lengths.
+- An accent plays once on the song bus. A positive `lead_beats` reserves
+  time before the fade, moving it to the first boundary that fits. With
+  `now`, the pickup starts immediately. Use a zero fade for a hard cut.
+- `source_state` stays on the outgoing state until the boundary.
+  `current_state` is the requested destination. Retargeting before the
+  boundary replaces the pending fade and stops its pickup. An in-progress
+  fade continues up to the next change. `stop` releases stems and accents.
+
 ### Drive an authored mixer from the game
 
 Pass a loaded `MixerConfig` to `Audio::Plugin.new(mixer_config: config)`
