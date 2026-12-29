@@ -956,7 +956,7 @@ module Garnet::Audio
       check_owner
       snapshot.bus_gains.each do |name, target|
         if bus = buses[name]?
-          set_bus_gain(bus, target, tween)
+          set_bus_gain(bus, target, snapshot.tween_for(name, tween))
         end
       end
       apply_controls(snapshot, buses, tween)
@@ -966,13 +966,13 @@ module Garnet::Audio
     def apply_controls(snapshot : MixerSnapshot, buses : Hash(String, Bus), tween : Tween) : Nil
       check_owner
       snapshot.sends.each do |key, gain|
-        set_send_gain(buses[key.bus], buses[key.target], gain, tween)
+        set_send_gain(buses[key.bus], buses[key.target], gain, snapshot.tween_for(key, tween))
       end
       snapshot.inserts.each do |key, value|
         EffectConfig.check_control(key, value)
         rack = effects(buses[key.bus])
         raise ArgumentError.new("Invalid insert index") unless 0 <= key.index < rack.size
-        rack[key.index].automate(key, value, tween, @sample_clock, @sample_rate)
+        rack[key.index].automate(key, value, snapshot.tween_for(key, tween), @sample_clock, @sample_rate)
       end
     end
 

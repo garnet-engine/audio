@@ -300,12 +300,20 @@ module Garnet::Audio
     end
   end
 
+  alias MixTarget = String | SendTarget | InsertTarget
+
   # Sparse mixer state. Old gain-only snapshots still load unchanged.
   record MixerSnapshot, name : String, bus_gains : Hash(String, Float32),
     sends : Hash(SendTarget, Float32) = {} of SendTarget => Float32,
-    inserts : Hash(InsertTarget, Float64) = {} of InsertTarget => Float64 do
+    inserts : Hash(InsertTarget, Float64) = {} of InsertTarget => Float64,
+    curves : Hash(MixTarget, MixCurve) = {} of MixTarget => MixCurve do
+    def tween_for(key : MixTarget, tween : Tween) : Tween
+      curve = curves[key]? || return tween
+      Tween.new(tween.start_time, tween.duration, tween.easing.with_curve(curve))
+    end
+
     def detached
-      copy_with(bus_gains: bus_gains.dup, sends: sends.dup, inserts: inserts.dup)
+      copy_with(bus_gains: bus_gains.dup, sends: sends.dup, inserts: inserts.dup, curves: curves.dup)
     end
 
     def to_json_any : JSON::Any
@@ -315,14 +323,21 @@ module Garnet::Audio
         "name"      => JSON::Any.new(name),
         "bus_gains" => JSON::Any.new(gains),
       })
+      gain_curves = {} of String => JSON::Any
+      curves.each { |key, curve| gain_curves[key] = curve.to_json_any if key.is_a?(String) }
+      data.as_h["gain_curves"] = JSON::Any.new(gain_curves) unless gain_curves.empty?
       unless sends.empty?
         data.as_h["sends"] = JSON::Any.new(sends.map do |key, gain|
-          JSON.parse({bus: key.bus, target: key.target, gain: gain}.to_json)
+          entry = JSON.parse({bus: key.bus, target: key.target, gain: gain}.to_json)
+          curves[key]?.try { |curve| entry.as_h["curve"] = curve.to_json_any }
+          entry
         end)
       end
       unless inserts.empty?
         data.as_h["inserts"] = JSON::Any.new(inserts.map do |key, value|
-          JSON.parse({bus: key.bus, index: key.index, type: key.type, param: key.param, value: value}.to_json)
+          entry = JSON.parse({bus: key.bus, index: key.index, type: key.type, param: key.param, value: value}.to_json)
+          curves[key]?.try { |curve| entry.as_h["curve"] = curve.to_json_any }
+          entry
         end)
       end
       data
@@ -331,6 +346,29 @@ module Garnet::Audio
     def self.from_json_any(node : JSON::Any) : self
       obj = node.as_h? || raise ArgumentError.new("MixerSnapshot must be an object")
       name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("MixerSnapshot requires name")
+      snapshot = new(name, parse_gains(obj))
+      obj["gain_curves"]?.try &.as_h.each do |key, curve|
+        raise ArgumentError.new("Mix curve requires a captured gain for #{key}") unless snapshot.bus_gains.has_key?(key)
+        snapshot.curves[key] = MixCurve.from_json_any(curve)
+      end
+      obj["sends"]?.try &.as_a.each do |route|
+        key = SendTarget.new(route["bus"].as_s, route["target"].as_s)
+        raise ArgumentError.new("Duplicate snapshot send") if snapshot.sends.has_key?(key)
+        gain = route["gain"].as_f? || route["gain"].as_i64.to_f64
+        raise ArgumentError.new("Invalid snapshot send level") unless (0..1).includes?(gain)
+        route["curve"]?.try { |curve| snapshot.curves[key] = MixCurve.from_json_any(curve) }
+        snapshot.sends[key] = gain.to_f32
+      end
+      obj["inserts"]?.try &.as_a.each do |control|
+        key = InsertTarget.new(control["bus"].as_s, control["index"].as_i, control["type"].as_s, control["param"].as_s)
+        raise ArgumentError.new("Duplicate snapshot insert control") if snapshot.inserts.has_key?(key)
+        control["curve"]?.try { |curve| snapshot.curves[key] = MixCurve.from_json_any(curve) }
+        snapshot.inserts[key] = control["value"].as_f? || control["value"].as_i64.to_f64
+      end
+      snapshot
+    end
+
+    private def self.parse_gains(obj)
       raw = obj["bus_gains"]?.try(&.as_h?) || {} of String => JSON::Any
       gains = {} of String => Float32
       raw.each do |bus_name, val|
@@ -338,20 +376,7 @@ module Garnet::Audio
         raise ArgumentError.new("Snapshot gain for #{bus_name} must be in 0..1") unless (0_f32..1_f32).includes?(gain)
         gains[bus_name] = gain
       end
-      snapshot = new(name, gains)
-      obj["sends"]?.try &.as_a.each do |route|
-        key = SendTarget.new(route["bus"].as_s, route["target"].as_s)
-        raise ArgumentError.new("Duplicate snapshot send") if snapshot.sends.has_key?(key)
-        gain = route["gain"].as_f? || route["gain"].as_i64.to_f64
-        raise ArgumentError.new("Invalid snapshot send level") unless (0..1).includes?(gain)
-        snapshot.sends[key] = gain.to_f32
-      end
-      obj["inserts"]?.try &.as_a.each do |control|
-        key = InsertTarget.new(control["bus"].as_s, control["index"].as_i, control["type"].as_s, control["param"].as_s)
-        raise ArgumentError.new("Duplicate snapshot insert control") if snapshot.inserts.has_key?(key)
-        snapshot.inserts[key] = control["value"].as_f? || control["value"].as_i64.to_f64
-      end
-      snapshot
+      gains
     end
   end
 

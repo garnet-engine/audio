@@ -74,6 +74,14 @@ module Garnet::Audio
     end
 
     def validate_controls(snapshot)
+      snapshot.curves.each_key do |key|
+        captured = case key
+                   in String       then snapshot.bus_gains.has_key?(key) && (key == "master" || @buses.any?(&.name.==(key)))
+                   in SendTarget   then snapshot.sends.has_key?(key)
+                   in InsertTarget then snapshot.inserts.has_key?(key)
+                   end
+        raise ArgumentError.new("Curve requires a captured mixer control") unless captured
+      end
       snapshot.sends.each do |key, value|
         strip = @buses.find { |bus| bus.name == key.bus }
         unless strip && strip.sends.any? { |route| route.target == key.target } && (0..1).includes?(value)
@@ -112,7 +120,34 @@ module Garnet::Audio
       mixed = MixerSnapshot.new("Blend", gains)
       blend_controls(weights, total, base.sends, mixed.sends, &.sends)
       blend_controls(weights, total, base.inserts, mixed.inserts, &.inserts)
+      blend_curves(weights, total, mixed)
       mixed
+    end
+
+    # Cubic control points combine linearly. Fold them once per mix change,
+    # leaving any weight without an override to the transition's easing.
+    private def blend_curves(weights, total, mixed)
+      return if weights.each_key.all? { |name| @snapshots[name].curves.empty? }
+      weights.each do |name, weight|
+        if weight == total
+          mixed.curves.merge!(@snapshots[name].curves)
+          return
+        end
+      end
+      keys = Set(MixTarget).new
+      weights.each_key { |name| @snapshots[name].curves.each_key { |key| keys << key } }
+      keys.each do |key|
+        early = late = influence = 0.0
+        weights.each do |name, weight|
+          curve = @snapshots[name].curves[key]? || next
+          amount = weight / total * curve.influence
+          early += amount * curve.early
+          late += amount * curve.late
+          influence += amount
+        end
+        next if influence.zero?
+        mixed.curves[key] = MixCurve.new(early / influence, late / influence, influence.clamp(0.0, 1.0))
+      end
     end
 
     private def blend_controls(weights, total, defaults, result : Hash(T, V), &) forall T, V
