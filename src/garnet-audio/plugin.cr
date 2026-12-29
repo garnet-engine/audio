@@ -192,7 +192,8 @@ module Garnet::Audio
     # Starts the group's saved timing as one cue. Detach the group and
     # its sound lookup before handing them to the mixer owner.
     def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
-                     *, parameters : Hash(String, String) = {} of String => String) : Cue
+                     *, parameters : Hash(String, String) = {} of String => String, intensity : Float64 = 0.0) : Cue
+      BankPattern.check_intensity(intensity)
       group = bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       raise ArgumentError.new("No pattern saved for #{group_name}") unless group.pattern
       copy = SfxBank.new({group_name => group.copy_with(entries: group.entries.dup, switch_cases: group.switch_cases.dup)})
@@ -201,8 +202,15 @@ module Garnet::Audio
       end
       values = parameters.dup
       cue = next_cue
-      send { |engine| engine.pattern_cue(cue, copy, clips, group_name, values) }
+      send { |engine| engine.pattern_cue(cue, copy, clips, group_name, values, intensity) }
       cue
+    end
+
+    # Retime this cue without restarting it or affecting existing voices.
+    def pattern_intensity(cue : Cue, value : Number) : Nil
+      amount = value.to_f64
+      BankPattern.check_intensity(amount)
+      send(&.pattern_intensity(cue, amount))
     end
 
     # Update a switch for subsequent triggers without restarting the clock.
@@ -468,10 +476,15 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def pattern_cue(cue, bank, clips, group, parameters) : Nil
-      @active_patterns[cue] = bank_player(bank, clips).start_pattern(group, parameters: parameters)
+    def pattern_cue(cue, bank, clips, group, parameters, intensity) : Nil
+      @active_patterns[cue] = bank_player(bank, clips).start_pattern(group, parameters: parameters, intensity: intensity)
     rescue ex
       @finished << CueFinished.new(cue, :failed, ex.message || ex.class.name)
+    end
+
+    # :nodoc:
+    def pattern_intensity(cue, value) : Nil
+      @active_patterns[cue]?.try(&.intensity=(value))
     end
 
     # :nodoc:
