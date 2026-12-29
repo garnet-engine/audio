@@ -51,7 +51,7 @@ module Garnet::Audio
       record Place, cue : Cue, position : Position, range : Float64, gain : Float32
       record Listeners, count : Int32
       record ListenerAt, listener : Listener
-      record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool
+      record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool, region : StreamRegion?
       record Stop, cue : Cue
       record Gain, cue : Cue, gain : Float32
       record Pan, cue : Cue, pan : Float32
@@ -166,12 +166,12 @@ module Garnet::Audio
 
     # Streams the file at *path* on *channel* (music by default). See `Mixer#play_stream`.
     def stream(path : Path | String, channel : Channel = Channel::Music, *, gain raw_gain : Number = 1_f32,
-               pan raw_pan : Number = 0_f32, loop : Bool = false) : Cue
+               pan raw_pan : Number = 0_f32, loop : Bool = false, region : StreamRegion? = nil) : Cue
       gain, pan = raw_gain.to_f32, raw_pan.to_f32
       check_gain(gain)
       check_pan(pan)
       cue = next_cue
-      @pending << Op::Stream.new(cue, path.to_s, channel, gain, pan, loop)
+      @pending << Op::Stream.new(cue, path.to_s, channel, gain, pan, loop, region)
       cue
     end
 
@@ -454,8 +454,8 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool) : Nil
-      track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop) }
+    def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool, region : StreamRegion?) : Nil
+      track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop, region: region) }
     end
 
     # :nodoc:
@@ -522,7 +522,7 @@ module Garnet::Audio
       in Output::Op::Listeners  then expect_listeners(command.count)
       in Output::Op::ListenerAt then add_listener(command.listener)
       in Output::Op::Stream
-        stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping)
+        stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping, command.region)
       in Output::Op::Stop          then stop_cue(command.cue)
       in Output::Op::Gain          then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
       in Output::Op::Pan           then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }

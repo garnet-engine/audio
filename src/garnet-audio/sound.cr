@@ -54,4 +54,38 @@ module Garnet::Audio
       @samples[frame * 2 + channel]
     end
   end
+
+  # A streaming asset can be much longer than an in-memory Sound. Validate
+  # the entire signal in blocks, then keep the original encoded artifact.
+  class SoundImporter < Content::Importer
+    getter version : Int32
+    getter extensions = %w[.wav .aiff .aif .caf .flac .mp3 .ogg .opus .aac .m4a]
+
+    def initialize(*, @version : Int32 = 2, @thumbnail : Proc(Content::Source, JSON::Any, Bytes?)? = nil)
+    end
+
+    def kind : String
+      "sound"
+    end
+
+    def thumbnail(source : Content::Source, settings : JSON::Any) : Bytes?
+      @thumbnail.try(&.call(source, settings))
+    end
+
+    def import(source : Content::Source, settings : JSON::Any, output : IO) : Nil
+      source.open do |io|
+        decoder = Kino::Audio::Decoder.new(io, sample_rate: SAMPLE_RATE, channels: 2)
+        block = Slice(Float32).new(8192)
+        while (count = decoder.read(block)) > 0
+          unless block[0, count * 2].all? { |value| value.finite? && value.abs <= 1_f32 }
+            raise Error.new("Invalid audio samples")
+          end
+        end
+        raise Error.new("Decoded audio stream is empty") if decoder.current_frame == 0
+      end
+      super
+    rescue ex : Kino::Audio::Error
+      raise Error.new("Audio decoding failed: #{ex.message}")
+    end
+  end
 end

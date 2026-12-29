@@ -6,6 +6,24 @@ private def tone(frames = 480)
 end
 
 describe Garnet::Audio::Plugin do
+  it "streams only the selected region on the game output" do
+    file = File.tempfile(".wav")
+    file.close
+    recording = Garnet::Audio::Recording.new(48000, 2)
+    recording.append(Slice[0.8_f32, 0.8_f32, 0.25_f32, -0.25_f32, 0.5_f32, 0.5_f32])
+    recording.write_wav(file.path)
+    game = Garnet::Audio::Headless.new
+    cue = game.output.stream(file.path, region: Garnet::Audio::StreamRegion.new(1, 2))
+    pcm = game.render(2)
+    pcm[0].should be_close(0.25, 0.001)
+    pcm[1].should be_close(-0.25, 0.001)
+    pcm[2].should eq(0)
+    game.events.should eq([Garnet::Audio::CueFinished.new(cue, :finished)])
+  ensure
+    game.try(&.close)
+    file.try(&.delete)
+  end
+
   it "mixes deterministically on the world thread without a device" do
     world = Garnet::World.new
     world.add_plugin(Garnet::Audio::Plugin.new(device: false))
