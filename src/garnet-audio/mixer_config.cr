@@ -1,6 +1,7 @@
 require "json"
 require "./dsp"
 require "./dsp_advanced"
+require "./mix_automation"
 
 module Garnet::Audio
   # Serializable DSP effect insert entry in `.mixer.json`.
@@ -131,7 +132,7 @@ module Garnet::Audio
   # Serializable bus strip in `.mixer.json`.
   record BusConfig, name : String, parent : String = "master", gain : Float32 = 1.0_f32,
     effects : Array(EffectConfig) = [] of EffectConfig,
-    sends : Array(SendConfig) = [] of SendConfig do
+    sends : Array(SendConfig) = [] of SendConfig, duck : DuckConfig? = nil do
     def to_json_any : JSON::Any
       data = {
         "name"    => JSON::Any.new(name),
@@ -139,6 +140,7 @@ module Garnet::Audio
         "gain"    => JSON::Any.new(gain.to_f64),
         "effects" => JSON::Any.new(effects.map(&.to_json_any)),
       }
+      duck.try { |config| data["duck"] = config.to_json_any }
       data["sends"] = JSON::Any.new(sends.map(&.to_json_any)) unless sends.empty?
       JSON::Any.new(data)
     end
@@ -150,7 +152,7 @@ module Garnet::Audio
       gain = (obj["gain"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
       effects = (obj["effects"]?.try(&.as_a?) || [] of JSON::Any).map { |item| EffectConfig.from_json_any(item) }
       sends = (obj["sends"]?.try(&.as_a?) || [] of JSON::Any).map { |item| SendConfig.from_json_any(item) }
-      new(name, parent, gain, effects, sends)
+      new(name, parent, gain, effects, sends, obj["duck"]?.try { |config| DuckConfig.from_json_any(config) })
     end
   end
 
@@ -188,11 +190,14 @@ module Garnet::Audio
     getter master_effects : Array(EffectConfig)
     getter buses : Array(BusConfig)
     getter snapshots : Hash(String, MixerSnapshot)
+    getter parameters : Hash(String, MixParameter)
 
     def initialize(@master_gain : Float32 = 1.0_f32,
                    @master_effects : Array(EffectConfig) = [] of EffectConfig,
                    @buses : Array(BusConfig) = [] of BusConfig,
-                   @snapshots : Hash(String, MixerSnapshot) = {} of String => MixerSnapshot)
+                   @snapshots : Hash(String, MixerSnapshot) = {} of String => MixerSnapshot,
+                   @parameters : Hash(String, MixParameter) = {} of String => MixParameter)
+      check_parameters
       raise ArgumentError.new("Master gain must be in 0..1") unless (0_f32..1_f32).includes?(@master_gain)
       seen = Set{"master"}
       @buses.each do |bus|
@@ -217,6 +222,10 @@ module Garnet::Audio
 
       @buses.each do |cfg|
         source = map[cfg.name]
+        if duck = cfg.duck
+          detector = map[duck.source]? || raise ArgumentError.new("Bus #{cfg.name} references missing sidechain #{duck.source}")
+          mixer.set_duck(source, detector, duck)
+        end
         cfg.sends.each do |send_cfg|
           target = map[send_cfg.target]? ||
                    raise ArgumentError.new("Bus #{cfg.name} send references unknown target #{send_cfg.target}")
@@ -229,13 +238,15 @@ module Garnet::Audio
     def to_json_any : JSON::Any
       snaps = {} of String => JSON::Any
       @snapshots.each { |name, snap| snaps[name] = snap.to_json_any }
-      JSON::Any.new({
+      result = JSON::Any.new({
         "version"        => JSON::Any.new(VERSION.to_i64),
         "master_gain"    => JSON::Any.new(@master_gain.to_f64),
         "master_effects" => JSON::Any.new(@master_effects.map(&.to_json_any)),
         "buses"          => JSON::Any.new(@buses.map(&.to_json_any)),
         "snapshots"      => JSON::Any.new(snaps),
       })
+      result.as_h["parameters"] = JSON::Any.new(@parameters.transform_values(&.to_json_any)) unless @parameters.empty?
+      result
     end
 
     def to_json : String
@@ -254,7 +265,9 @@ module Garnet::Audio
       if raw_snaps = obj["snapshots"]?.try(&.as_h?)
         raw_snaps.each { |name, val| snapshots[name] = MixerSnapshot.from_json_any(val) }
       end
-      new(master_gain, master_fx, buses, snapshots)
+      parameters = {} of String => MixParameter
+      obj["parameters"]?.try &.as_h.each { |name, raw| parameters[name] = MixParameter.from_json_any(raw) }
+      new(master_gain, master_fx, buses, snapshots, parameters)
     end
 
     def self.load(source : Content::Source) : self

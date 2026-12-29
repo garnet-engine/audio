@@ -232,3 +232,47 @@ the mixer thread.
 - **Time-Synced Adaptive Music Stems (`garnet-adaptive-music-v1`, `.music.json`):**
   `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
   lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
+
+### Drive an authored mixer from the game
+
+Pass a loaded `MixerConfig` to `Audio::Plugin.new(mixer_config: config)`
+or `Audio::Output.new(mixer_config: config)` for offline rendering. The
+plugin copies and validates the routing before it starts the audio thread.
+It maps built-in channels to `master`, `music`, `effects` (or `sfx`),
+`dialogue` and `ambience`. Missing channels get a direct bus to master.
+Additional authored buses are available by name in `output.send` via
+`engine.bus("hall")`.
+
+```json
+{
+  "version": 1,
+  "buses": [
+    {"name": "music", "duck": {"source": "dialogue", "threshold_db": -36,
+      "depth_db": 12, "attack_ms": 10, "release_ms": 250}},
+    {"name": "dialogue"},
+    {"name": "sfx"}
+  ],
+  "snapshots": {
+    "calm": {"name": "calm", "bus_gains": {"music": 0.4, "sfx": 1}},
+    "battle": {"name": "battle", "bus_gains": {"music": 0.9, "sfx": 0.8}}
+  },
+  "parameters": {
+    "danger": {"from": "calm", "to": "battle", "transition_ms": 200}
+  }
+}
+```
+
+Call `output.mix_parameter("danger", 0.75)` when danger changes. The
+value ranges from zero to one and the linear transition starts from the
+current gain. For several snapshots use
+`output.blend_snapshots({"calm" => 1.0, "battle" => 3.0}, Audio::Tween.linear(0.2))`.
+Weights are relative. A missing gain falls back to the bus's original level.
+A bus absent from every selected snapshot keeps its current automation.
+
+Ducking reads the source's post-fader stereo peak per sample. The target
+moves toward the requested attenuation above threshold and returns to unity
+below it. Attack and release are exponential time constants in milliseconds,
+with zero for immediate response. Reduction applies after the target's
+inserts and before its sends. The sidechain carries no audio. Routing cycles
+are rejected across parent, send and detector connections. Inspect the
+current linear multiplier with `mixer.duck_gain(bus)`.
