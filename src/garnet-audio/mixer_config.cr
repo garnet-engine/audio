@@ -1,14 +1,158 @@
 require "json"
 require "./dsp"
 require "./dsp_advanced"
+require "./snapshot_controls"
 require "./mix_automation"
 
 module Garnet::Audio
   # Serializable DSP effect insert entry in `.mixer.json`.
   record EffectConfig, type : String, params : Hash(String, JSON::Any) = {} of String => JSON::Any,
     bypassed : Bool = false do
+    # Each control carries the runtime default and the useful editing range.
+    CONTROLS = {
+      "reverb" => [{"mix", 0.25, 0.0, 1.0}, {"room_size", 0.6, 0.0, 1.0}, {"damping", 0.4, 0.0, 1.0}],
+      "delay"  => [{"mix", 0.3, 0.0, 1.0}, {"delay_seconds", 0.25, 0.01, 5.0}, {"feedback", 0.35, 0.0, 0.99}, {"damping", 0.2, 0.0, 1.0}],
+      "eq"     => [{"low_gain_db", 0.0, -18.0, 18.0}, {"mid_gain_db", 0.0, -18.0, 18.0}, {"high_gain_db", 0.0, -18.0, 18.0},
+               {"low_freq_hz", 120.0, 30.0, 500.0}, {"mid_freq_hz", 1000.0, 120.0, 8000.0}, {"high_freq_hz", 6000.0, 1000.0, 20000.0},
+               {"low_q", 0.70710678, 0.1, 10.0}, {"mid_q", 1.0, 0.1, 10.0}, {"high_q", 0.70710678, 0.1, 10.0}],
+      "biquad"               => [{"cutoff_hz", 1000.0, 30.0, 20000.0}, {"q", 0.7071, 0.1, 12.0}, {"gain_db", 0.0, -24.0, 24.0}],
+      "compressor"           => [{"threshold_db", -12.0, -60.0, 0.0}, {"ratio", 4.0, 1.0, 20.0}, {"attack_ms", 5.0, 0.1, 100.0}, {"release_ms", 80.0, 1.0, 1000.0}, {"makeup_db", 0.0, -12.0, 24.0}],
+      "limiter"              => [{"ceiling_db", -1.0, -24.0, 0.0}, {"release_ms", 40.0, 1.0, 500.0}],
+      "distortion"           => [{"drive", 2.0, 1.0, 12.0}, {"mix", 1.0, 0.0, 1.0}, {"bit_depth", 8.0, 1.0, 24.0}],
+      "panning"              => [{"pan", 0.0, -1.0, 1.0}, {"smoothing_seconds", 0.005, 0.0, 1.0}],
+      "volume"               => [{"gain", 1.0, 0.0, 1.0}, {"smoothing_seconds", 0.005, 0.0, 1.0}],
+      "waveshaper"           => [{"mix", 1.0, 0.0, 1.0}, {"drive", 4.0, 1.0, 16.0}],
+      "lookahead_compressor" => [{"threshold_db", -12.0, -60.0, 0.0}, {"ratio", 4.0, 1.0, 20.0}, {"attack_ms", 3.0, 0.1, 100.0},
+                                 {"release_ms", 80.0, 1.0, 1000.0}, {"knee_db", 6.0, 0.0, 24.0}, {"lookahead_ms", 6.0, 0.0, 20.0}, {"makeup_db", 0.0, -12.0, 24.0}],
+      "lookahead_limiter"  => [{"ceiling_db", -1.0, -24.0, 0.0}, {"knee_db", 0.0, 0.0, 24.0}, {"release_ms", 40.0, 1.0, 500.0}, {"lookahead_ms", 6.0, 0.0, 20.0}],
+      "convolution_reverb" => [{"mix", 0.35, 0.0, 1.0}, {"duration_seconds", 0.6, 0.05, 3.0}, {"decay", 3.5, 0.1, 12.0}],
+      "hrtf_panner"        => [{"azimuth", 0.0, -::Math::PI, ::Math::PI}, {"elevation", 0.0, -::Math::PI / 2, ::Math::PI / 2}, {"distance_gain", 1.0, 0.0, 1.0}],
+    }
+
+    # These settings rebuild processing state or change ramp behaviour.
+    def self.live_control?(kind, key)
+      return false unless CONTROLS[kind]?.try &.any? { |row| row[0] == key }
+      return false if key.in?("delay_seconds", "duration_seconds", "decay", "lookahead_ms", "smoothing_seconds", "bit_depth")
+      !(kind == "waveshaper" && key == "drive")
+    end
+
+    def self.check_control(key, value)
+      unless live_control?(key.type, key.param) && value.to_f32.finite? && valid_value?(key.param, value)
+        raise ArgumentError.new("Invalid snapshot control #{key.type}.#{key.param} on #{key.bus}")
+      end
+    end
+
+    # Editor slider ranges are intentionally narrower than valid runtime values.
+    private def self.valid_value?(param, value)
+      case param
+      when "mix", "room_size", "damping", "distance_gain" then (0..1).includes?(value)
+      when "feedback"                                     then (0_f32..0.99_f32).includes?(value.to_f32)
+      when "pan"                                          then (-1..1).includes?(value)
+      when "ratio"                                        then value >= 1
+      when "gain", "knee_db"                              then value >= 0
+      when "drive", "attack_ms", "release_ms"             then value.to_f32 > 0
+      else
+        if param.ends_with?("_hz") || param.ends_with?("_q") || param == "q"
+          value > 0
+        else
+          true
+        end
+      end
+    end
+
+    def each_control(&)
+      CONTROLS[type]?.try &.each do |key, default, low, high|
+        next unless EffectConfig.live_control?(type, key)
+        yield key, num(key, default), low, high
+      end
+    end
+
+    private def bind_controls(effect)
+      case type
+      when "reverb"
+        reverb_fx = effect.as(ReverbEffect)
+        reverb_fx.bind_control(type, "mix", reverb_fx.mix.to_f64) { |v| reverb_fx.mix = v.to_f32 }
+        reverb_fx.bind_control(type, "room_size", reverb_fx.room_size.to_f64) { |v| reverb_fx.room_size = v.to_f32 }
+        reverb_fx.bind_control(type, "damping", reverb_fx.damping.to_f64) { |v| reverb_fx.damping = v.to_f32 }
+      when "delay"
+        delay_fx = effect.as(DelayEffect)
+        delay_fx.bind_control(type, "mix", delay_fx.mix.to_f64) { |v| delay_fx.mix = v.to_f32 }
+        delay_fx.bind_control(type, "feedback", delay_fx.feedback.to_f64) { |v| delay_fx.feedback = v.to_f32 }
+        delay_fx.bind_control(type, "damping", delay_fx.damping.to_f64) { |v| delay_fx.damping = v.to_f32 }
+      when "eq"
+        eq_fx = effect.as(EQFilter)
+        eq_fx.bind_control(type, "low_gain_db", eq_fx.low_gain_db.to_f64) { |v| eq_fx.configure(low_gain_db: v) }
+        eq_fx.bind_control(type, "mid_gain_db", eq_fx.mid_gain_db.to_f64) { |v| eq_fx.configure(mid_gain_db: v) }
+        eq_fx.bind_control(type, "high_gain_db", eq_fx.high_gain_db.to_f64) { |v| eq_fx.configure(high_gain_db: v) }
+        eq_fx.bind_control(type, "low_freq_hz", eq_fx.low_freq_hz.to_f64) { |v| eq_fx.configure(low_freq_hz: v) }
+        eq_fx.bind_control(type, "mid_freq_hz", eq_fx.mid_freq_hz.to_f64) { |v| eq_fx.configure(mid_freq_hz: v) }
+        eq_fx.bind_control(type, "high_freq_hz", eq_fx.high_freq_hz.to_f64) { |v| eq_fx.configure(high_freq_hz: v) }
+        eq_fx.bind_control(type, "low_q", eq_fx.low_q.to_f64) { |v| eq_fx.configure(low_q: v) }
+        eq_fx.bind_control(type, "mid_q", eq_fx.mid_q.to_f64) { |v| eq_fx.configure(mid_q: v) }
+        eq_fx.bind_control(type, "high_q", eq_fx.high_q.to_f64) { |v| eq_fx.configure(high_q: v) }
+      when "biquad"
+        biquad_fx = effect.as(BiquadFilter)
+        biquad_fx.bind_control(type, "cutoff_hz", biquad_fx.cutoff_hz.to_f64) { |v| biquad_fx.configure(cutoff_hz: v) }
+        biquad_fx.bind_control(type, "q", biquad_fx.q.to_f64) { |v| biquad_fx.configure(q: v) }
+        biquad_fx.bind_control(type, "gain_db", biquad_fx.gain_db.to_f64) { |v| biquad_fx.configure(gain_db: v) }
+      when "compressor"
+        compressor_fx = effect.as(Compressor)
+        compressor_fx.bind_control(type, "threshold_db", compressor_fx.threshold_db.to_f64) { |v| compressor_fx.threshold_db = v }
+        compressor_fx.bind_control(type, "ratio", compressor_fx.ratio.to_f64) { |v| compressor_fx.ratio = v }
+        compressor_fx.bind_control(type, "attack_ms", compressor_fx.attack_ms.to_f64) { |v| compressor_fx.attack_ms = v }
+        compressor_fx.bind_control(type, "release_ms", compressor_fx.release_ms.to_f64) { |v| compressor_fx.release_ms = v }
+        compressor_fx.bind_control(type, "makeup_db", compressor_fx.makeup_db.to_f64) { |v| compressor_fx.makeup_db = v }
+      when "limiter"
+        limiter_fx = effect.as(Compressor)
+        limiter_fx.bind_control(type, "ceiling_db", limiter_fx.threshold_db.to_f64) { |v| limiter_fx.threshold_db = v }
+        limiter_fx.bind_control(type, "release_ms", limiter_fx.release_ms.to_f64) { |v| limiter_fx.release_ms = v }
+      when "distortion"
+        distortion_fx = effect.as(DistortionEffect)
+        distortion_fx.bind_control(type, "drive", distortion_fx.drive.to_f64) { |v| distortion_fx.drive = v.to_f32 }
+        distortion_fx.bind_control(type, "mix", distortion_fx.mix.to_f64) { |v| distortion_fx.mix = v.to_f32 }
+      when "panning"
+        panning_fx = effect.as(PanningControl)
+        panning_fx.bind_control(type, "pan", panning_fx.pan.to_f64) { |v| panning_fx.set_pan(v, 0.0) }
+      when "volume"
+        volume_fx = effect.as(VolumeControl)
+        volume_fx.bind_control(type, "gain", volume_fx.gain.to_f64) { |v| volume_fx.set_gain(v, 0.0) }
+      else
+        bind_advanced_controls(effect)
+      end
+    end
+
+    private def bind_advanced_controls(effect)
+      case type
+      when "waveshaper"
+        waveshaper_fx = effect.as(WaveShaperEffect)
+        waveshaper_fx.bind_control(type, "mix", waveshaper_fx.mix.to_f64) { |v| waveshaper_fx.mix = v.to_f32 }
+      when "lookahead_compressor"
+        lookahead_compressor_fx = effect.as(LookaheadCompressor)
+        lookahead_compressor_fx.bind_control(type, "threshold_db", lookahead_compressor_fx.threshold_db.to_f64) { |v| lookahead_compressor_fx.threshold_db = v.to_f32 }
+        lookahead_compressor_fx.bind_control(type, "ratio", lookahead_compressor_fx.ratio.to_f64) { |v| lookahead_compressor_fx.ratio = v.to_f32 }
+        lookahead_compressor_fx.bind_control(type, "attack_ms", lookahead_compressor_fx.attack_ms.to_f64) { |v| lookahead_compressor_fx.attack_ms = v.to_f32 }
+        lookahead_compressor_fx.bind_control(type, "release_ms", lookahead_compressor_fx.release_ms.to_f64) { |v| lookahead_compressor_fx.release_ms = v.to_f32 }
+        lookahead_compressor_fx.bind_control(type, "knee_db", lookahead_compressor_fx.knee_db.to_f64) { |v| lookahead_compressor_fx.knee_db = v.to_f32 }
+        lookahead_compressor_fx.bind_control(type, "makeup_db", lookahead_compressor_fx.makeup_db.to_f64) { |v| lookahead_compressor_fx.makeup_db = v.to_f32 }
+      when "lookahead_limiter"
+        lookahead_limiter_fx = effect.as(LookaheadCompressor)
+        lookahead_limiter_fx.bind_control(type, "ceiling_db", lookahead_limiter_fx.threshold_db.to_f64) { |v| lookahead_limiter_fx.threshold_db = v.to_f32 }
+        lookahead_limiter_fx.bind_control(type, "knee_db", lookahead_limiter_fx.knee_db.to_f64) { |v| lookahead_limiter_fx.knee_db = v.to_f32 }
+        lookahead_limiter_fx.bind_control(type, "release_ms", lookahead_limiter_fx.release_ms.to_f64) { |v| lookahead_limiter_fx.release_ms = v.to_f32 }
+      when "convolution_reverb"
+        convolution_reverb_fx = effect.as(ConvolutionReverb)
+        convolution_reverb_fx.bind_control(type, "mix", convolution_reverb_fx.mix.to_f64) { |v| convolution_reverb_fx.mix = v.to_f32 }
+      when "hrtf_panner"
+        hrtf_panner_fx = effect.as(HrtfPanner)
+        hrtf_panner_fx.bind_control(type, "azimuth", hrtf_panner_fx.azimuth.to_f64) { |v| hrtf_panner_fx.azimuth = v.to_f32 }
+        hrtf_panner_fx.bind_control(type, "elevation", hrtf_panner_fx.elevation.to_f64) { |v| hrtf_panner_fx.elevation = v.to_f32 }
+        hrtf_panner_fx.bind_control(type, "distance_gain", hrtf_panner_fx.distance_gain.to_f64) { |v| hrtf_panner_fx.distance_gain = v.to_f32 }
+      end
+    end
+
     def instantiate : Effect
       effect = build_effect
+      bind_controls(effect)
       effect.bypassed = bypassed
       effect
     end
@@ -156,15 +300,32 @@ module Garnet::Audio
     end
   end
 
-  # Named mixer snapshot mapping bus names to target gains (`0.0..1.0`).
-  record MixerSnapshot, name : String, bus_gains : Hash(String, Float32) do
+  # Sparse mixer state. Old gain-only snapshots still load unchanged.
+  record MixerSnapshot, name : String, bus_gains : Hash(String, Float32),
+    sends : Hash(SendTarget, Float32) = {} of SendTarget => Float32,
+    inserts : Hash(InsertTarget, Float64) = {} of InsertTarget => Float64 do
+    def detached
+      copy_with(bus_gains: bus_gains.dup, sends: sends.dup, inserts: inserts.dup)
+    end
+
     def to_json_any : JSON::Any
       gains = {} of String => JSON::Any
       bus_gains.each { |bus_name, val| gains[bus_name] = JSON::Any.new(val.to_f64) }
-      JSON::Any.new({
+      data = JSON::Any.new({
         "name"      => JSON::Any.new(name),
         "bus_gains" => JSON::Any.new(gains),
       })
+      unless sends.empty?
+        data.as_h["sends"] = JSON::Any.new(sends.map do |key, gain|
+          JSON.parse({bus: key.bus, target: key.target, gain: gain}.to_json)
+        end)
+      end
+      unless inserts.empty?
+        data.as_h["inserts"] = JSON::Any.new(inserts.map do |key, value|
+          JSON.parse({bus: key.bus, index: key.index, type: key.type, param: key.param, value: value}.to_json)
+        end)
+      end
+      data
     end
 
     def self.from_json_any(node : JSON::Any) : self
@@ -177,7 +338,20 @@ module Garnet::Audio
         raise ArgumentError.new("Snapshot gain for #{bus_name} must be in 0..1") unless (0_f32..1_f32).includes?(gain)
         gains[bus_name] = gain
       end
-      new(name, gains)
+      snapshot = new(name, gains)
+      obj["sends"]?.try &.as_a.each do |route|
+        key = SendTarget.new(route["bus"].as_s, route["target"].as_s)
+        raise ArgumentError.new("Duplicate snapshot send") if snapshot.sends.has_key?(key)
+        gain = route["gain"].as_f? || route["gain"].as_i64.to_f64
+        raise ArgumentError.new("Invalid snapshot send level") unless (0..1).includes?(gain)
+        snapshot.sends[key] = gain.to_f32
+      end
+      obj["inserts"]?.try &.as_a.each do |control|
+        key = InsertTarget.new(control["bus"].as_s, control["index"].as_i, control["type"].as_s, control["param"].as_s)
+        raise ArgumentError.new("Duplicate snapshot insert control") if snapshot.inserts.has_key?(key)
+        snapshot.inserts[key] = control["value"].as_f? || control["value"].as_i64.to_f64
+      end
+      snapshot
     end
   end
 
@@ -198,6 +372,7 @@ module Garnet::Audio
                    @snapshots : Hash(String, MixerSnapshot) = {} of String => MixerSnapshot,
                    @parameters : Hash(String, MixParameter) = {} of String => MixParameter)
       check_parameters
+      @snapshots.each_value { |snapshot| validate_controls(snapshot) }
       raise ArgumentError.new("Master gain must be in 0..1") unless (0_f32..1_f32).includes?(@master_gain)
       seen = Set{"master"}
       @buses.each do |bus|

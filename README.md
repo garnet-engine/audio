@@ -229,7 +229,7 @@ the mixer thread.
   `DelayEffect`, or `ReverbEffect` to any bus via `mixer.add_effect(bus, effect)`.
   Read per-bus peak and RMS levels after each block with `mixer.meter(bus)`.
 - **Mixer configs & snapshots (`.mixer.json`):** `MixerConfig` builds buses,
-  DSP insert racks, and named `MixerSnapshot`s applied with smooth timed gain
+  DSP insert racks, and named `MixerSnapshot`s applied with synchronized control
   ramps via `mixer.apply_snapshot(snapshot, buses, 250.milliseconds)`.
 - **Doppler & occlusion:** `Audio.doppler_pitch(listener_pos, listener_vel, source_pos, source_vel)`
   and `Audio.occlusion_params(occlusion)` compute radial Doppler pitch shift
@@ -374,17 +374,38 @@ Additional authored buses are available by name in `output.send` via
     "battle": {"name": "battle", "bus_gains": {"music": 0.9, "sfx": 0.8}}
   },
   "parameters": {
-    "danger": {"from": "calm", "to": "battle", "transition_ms": 200}
+    "danger": {"from": "calm", "to": "battle", "transition_ms": 200, "curve": "smooth"}
   }
 }
 ```
 
 Call `output.mix_parameter("danger", 0.75)` when danger changes. The
-value ranges from zero to one and the linear transition starts from the
-current gain. For several snapshots use
+value ranges from zero to one. The transition starts at the current values.
+Choose `linear` (default), `smooth`, `ease_in` or `ease_out` for its timing.
+The curve shapes the transition over time. The final blend still uses
+the supplied gameplay value. For several snapshots use
 `output.blend_snapshots({"calm" => 1.0, "battle" => 3.0}, Audio::Tween.linear(0.2))`.
-Weights are relative. A missing gain falls back to the bus's original level.
-A bus absent from every selected snapshot keeps its current automation.
+Weights are relative. A missing control falls back to the authored value.
+Controls absent from all selected snapshots keep their current automation.
+
+Use `config.capture_snapshot("Hall")` to capture the authored faders, send
+levels and continuous insert settings, including their defaults. To store
+a sparse snapshot, include only the values you want to change. For example,
+on a mixer with a send from sfx to Hall and reverb in Hall's first slot:
+
+```json
+{
+  "name": "Cavern",
+  "bus_gains": {},
+  "sends": [{"bus": "sfx", "target": "Hall", "gain": 0.7}],
+  "inserts": [{"bus": "Hall", "index": 0, "type": "reverb", "param": "mix", "value": 0.8}]
+}
+```
+
+Use `EffectConfig.live_control?(type, param)` to check a setting.
+Delay length, lookahead, impulse construction, smoothing time, waveshaper
+drive, bit depth, bypass and discrete choices stay on the rack. The mixer
+retains the same DSP instances and delay history throughout a transition.
 
 Ducking reads the source's post-fader stereo peak per sample. The target
 moves toward the requested attenuation above threshold and returns to unity
