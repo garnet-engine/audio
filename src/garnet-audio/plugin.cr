@@ -175,6 +175,20 @@ module Garnet::Audio
       cue
     end
 
+    # Instantiate a private source before transferring it to the mixer.
+    def play_patch(patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
+                   *, parameters : Hash(String, Float64) = {} of String => Float64) : Cue
+      source = PatchSource.new(patch, clips)
+      parameters.each { |name, value| source.parameter(name, value) }
+      cue = next_cue
+      send(&.patch_cue(cue, source))
+      cue
+    end
+
+    def patch_parameter(cue : Cue, name : String, value : Number, frames : Int32 = 0) : Nil
+      send(&.patch_parameter(cue, name, value.to_f64, frames))
+    end
+
     # Starts the group's saved timing as one cue. Detach the group and
     # its sound lookup before handing them to the mixer owner.
     def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
@@ -358,6 +372,7 @@ module Garnet::Audio
     @buses = {} of Channel => Bus
     @voices = {} of UInt64 => Voice
     @cues = {} of Voice => Cue
+    @patches = {} of Cue => PatchSource
     @active_patterns = {} of Cue => BankPlayback
     @placements = {} of UInt64 => Placement
     @finished = [] of CueFinished | OutputError
@@ -433,6 +448,23 @@ module Garnet::Audio
     # :nodoc:
     def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool) : Nil
       track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop) }
+    end
+
+    # :nodoc:
+    def patch_cue(cue, source) : Nil
+      track(cue) do
+        name = source.patch.bus
+        channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
+        target = @routes[name]? || (channel ? bus(channel) : @mixer.master)
+        voice = @mixer.play_source(source, bus: target)
+        @patches[cue] = source
+        voice
+      end
+    end
+
+    # :nodoc:
+    def patch_parameter(cue, name, value, frames) : Nil
+      @patches[cue]?.try(&.parameter(name, value, frames))
     end
 
     # :nodoc:
@@ -520,6 +552,7 @@ module Garnet::Audio
       @finished.clear
       @mixer.drain_events do |completion|
         if cue = @cues.delete(completion.voice)
+          @patches.delete(cue)
           @voices.delete(cue.id)
           @placements.delete(cue.id)
           into << CueFinished.new(cue, completion.kind, completion.error)
@@ -529,6 +562,7 @@ module Garnet::Audio
 
     # :nodoc:
     def close : Nil
+      @patches.clear
       @active_patterns.clear
       @mixer.close
     end

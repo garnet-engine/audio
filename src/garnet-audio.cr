@@ -80,6 +80,7 @@ end
 
 require "./garnet-audio/sound"
 require "./garnet-audio/sound_source"
+require "./garnet-audio/patch_source"
 require "./garnet-audio/tween"
 require "./garnet-audio/clock"
 require "./garnet-audio/modulator"
@@ -103,3 +104,5 @@ Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("sfxbank", [".sfxbank.json"], Garnet::Audio::SfxBank))
 Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("music", [".music.json"], Garnet::Audio::AdaptiveMusic))
+Garnet::Content::Importer.register(
+  Garnet::Content::Importer.loader("soundpatch", [".soundpatch.json"], Garnet::Audio::SoundPatch))

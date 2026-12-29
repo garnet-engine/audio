@@ -369,7 +369,7 @@ module Garnet::Audio
           if written == 0
             return @source.finished? ? offset : nil
           end
-          return offset if written < needed && @source.finished?
+          return offset if @source.finished?
         end
         nil
       end
