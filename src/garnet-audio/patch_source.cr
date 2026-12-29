@@ -25,7 +25,7 @@ module Garnet::Audio
       def initialize(@node : PatchNode, units : Array(Unit), clips : Hash(String, Sound))
         @input = @node.inputs.map { |index| index < 0 ? nil : units[index] }
         @value = @node.values.first? || 0.0
-        @hits = Array(Int64).new(MAX_HITS) if @node.op.trigger?
+        @hits = Array(Int64).new(MAX_HITS) if @node.live_trigger?
         if name = @node.clip
           @clip = clips[name]? || raise ArgumentError.new("Missing patch clip #{name}")
         end
@@ -63,6 +63,7 @@ module Garnet::Audio
       end
 
       private def external_hit(frame)
+        return event(0) if @input[0]
         hits = @hits || return false
         if hits.last? == frame
           hits.pop
@@ -104,11 +105,7 @@ module Garnet::Audio
         when .trigger?, .trigger_merge?, .trigger_delay?, .trigger_repeat?
           fire(op, frame, rate)
         when .parameter?
-          if @remaining > 0
-            @value += (@target - @value) / @remaining
-            @remaining -= 1
-          end
-          @left = @right = @value
+          step_parameter
         when .sine?, .triangle?, .pulse?, .lfo?
           @left = @right = oscillator(op, rate)
         when .noise?
@@ -128,6 +125,16 @@ module Garnet::Audio
           @left = process(op, false, rate)
           @right = process(op, true, rate)
         end
+      end
+
+      private def step_parameter
+        if driver = @input[0]
+          @value = driver.left.clamp(@node.values[1], @node.values[2])
+        elsif @remaining > 0
+          @value += (@target - @value) / @remaining
+          @remaining -= 1
+        end
+        @left = @right = @value
       end
 
       private def oscillator(op, rate)
@@ -211,12 +218,16 @@ module Garnet::Audio
 
     def initialize(@patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound)
       @rng = Random.new(@patch.seed)
-      @patch.nodes.each_with_index do |node, index|
-        next if index > @patch.output && !node.op.parameter?
+      @patch.program.each do |node|
         unit = Unit.new(node, @units, clips)
-        @triggers[node.id] = unit if node.op.trigger?
-        @parameters[node.id] = unit if node.op.parameter?
-        @units << unit if index <= @patch.output
+        @triggers[node.id] = unit if node.live_trigger?
+        @parameters[node.id] = unit if node.live_parameter?
+        @units << unit
+      end
+      # Preserve the ability to set disconnected top-level defaults.
+      (@patch.output + 1...@patch.nodes.size).each do |index|
+        node = @patch.nodes[index]
+        @parameters[node.id] = Unit.new(node, @units, clips) if node.op.parameter?
       end
     end
 

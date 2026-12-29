@@ -490,3 +490,29 @@ A patch has one output and at most 128 nodes. Loading rejects cycles, duplicate
 input drivers, invalid ports and invalid settings even in disconnected branches.
 To render offline use `Headless` or pass a fresh `PatchSource` to
 `Mixer#play_source` for each voice.
+
+#### Reuse a patch as a node
+
+A graph can embed a saved sound patch once and use it multiple times.
+The Sound editor writes a `subpatches` object keyed by local definition
+name. Each entry contains `patch` (a complete sound patch document) and
+optionally `source` (the project asset GUID used for editor refresh).
+A definition named `bell` gives the parent a `patch:bell` node type.
+
+- An instance such as `"high":{"type":"patch:bell","properties":{"pitch":880}}`
+  accepts one input per active top-level Parameter and Trigger in the child.
+  Port names are child node IDs. Wire the instance's `out` to a signal pin.
+- An unconnected parameter inherits the source default unless overridden
+  on the instance. Gameplay can address it as `high.pitch`. Likewise,
+  `output.patch_trigger(cue, "high.strike")` fires only that instance.
+  Nested paths work the same way. A wire takes over the corresponding
+  control, including the trigger's on-play behavior. A parameter reads
+  the driving signal's left channel, clamped to the child range.
+- Each instance keeps separate phase, filter, clip and trigger state.
+  The child Output still applies its gain. The outer voice owns duration,
+  bus and random stream. All clip paths are relative to the outer asset.
+- `SoundPatch#nodes` retains the authored graph. Use `#pins(id)` for its
+  dynamic ports and `#program` to find all clips or live controls feeding
+  playback. Compilation expands instances before rendering. The limit
+  is 128 nodes after expansion, including disconnected instances, and
+  eight levels of nesting. No project lookup runs on the audio thread.

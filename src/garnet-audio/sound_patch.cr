@@ -15,6 +15,7 @@ module Garnet::Audio
 
   enum PatchOp
     Parameter
+    Subpatch
     Trigger
     TriggerRepeat
     TriggerDelay
@@ -58,6 +59,7 @@ module Garnet::Audio
       signal = PatchPin.new("signal", 0.0, -1.0, 1.0)
       hz = PatchPin.new("frequency", 440.0, 0.0, 20000.0, 1.0)
       case self
+      in .subpatch? then [] of PatchPin # The definition supplies the ports.
       in .trigger?
         [PatchPin.new("on_play", 0.0, 0.0, 1.0, 1.0, false)]
       in .trigger_repeat?
@@ -88,13 +90,26 @@ module Garnet::Audio
     end
   end
 
-  record PatchNode, id : String, op : PatchOp, values : Array(Float64), inputs : Array(Int32), clip : String?
+  record PatchNode, id : String, op : PatchOp, values : Array(Float64), inputs : Array(Int32), clip : String?, definition : String? = nil do
+    # A parent wire takes ownership of a child control.
+    def live_parameter?
+      op.parameter? && inputs[0] < 0
+    end
+
+    def live_trigger?
+      op.trigger? && inputs[0] < 0
+    end
+  end
 
   # Compiles the document once into dependency order. Disconnected nodes
   # are also validated, but only the output's dependencies run per sample.
   class SoundPatch
-    FORMAT = "garnet-sound-patch-v1"
-    LIMIT  = 128
+    FORMAT    = "garnet-sound-patch-v1"
+    LIMIT     = 128
+    MAX_DEPTH =   8
+    getter program = [] of PatchNode
+    getter subpatches = {} of String => SoundPatch
+    getter ports = [] of PatchPin
     getter duration : Float64
     getter bus : String
     getter seed : Int64
@@ -124,7 +139,7 @@ module Garnet::Audio
       @tree.to_pretty_json + "\n"
     end
 
-    private def initialize(@tree : JSON::Any)
+    protected def initialize(@tree : JSON::Any, depth = 0)
       unless @tree["format"].as_s == FORMAT && @tree["version"].as_i == 1
         raise ArgumentError.new("Unsupported sound patch format or version")
       end
@@ -135,11 +150,90 @@ module Garnet::Audio
       @seed = @tree["seed"]?.try(&.as_i64) || 1_i64
       @raw = @tree["nodes"].as_h
       raise ArgumentError.new("Sound patch limit is #{LIMIT} nodes") if @raw.size > LIMIT
+      @output = -1
+      read_subpatches(depth)
       root = validate_nodes
       @tree["edges"].as_a.each { |edge| connect(edge) }
-      @output = -1
       @output = compile(root)
       @raw.each_key { |id| compile(id) }
+      expand
+    end
+
+    private def read_subpatches(depth)
+      definitions = @tree["subpatches"]?.try(&.as_h) || return
+      raise ArgumentError.new("Subpatch definition limit exceeded") if definitions.size > LIMIT
+      definitions.each do |name, value|
+        raise ArgumentError.new("Subpatch depth limit exceeded") if depth >= MAX_DEPTH
+        raise ArgumentError.new("Invalid subpatch name") unless name.matches?(/\A[a-zA-Z0-9_:-]{1,96}\z/)
+        value["source"]?.try(&.as_s)
+        @subpatches[name] = SoundPatch.new(value["patch"], depth + 1)
+      end
+    end
+
+    private def definition(id)
+      name = @raw[id]["type"].as_s
+      name[6..] if name.starts_with?("patch:")
+    end
+
+    def pins(id : String)
+      op = kind(id)
+      node_pins(op, definition(id))
+    end
+
+    private def node_pins(op, key)
+      key ? @subpatches[key].ports : op.pins
+    end
+
+    # Keep canvas nodes intact. Only the compiled program is expanded.
+    # Parent indices map to the last instruction of each child (its Output).
+    private def expand
+      if @subpatches.empty?
+        @program = @nodes.first(@output + 1)
+        @program.each { |node| expose(node) }
+        return
+      end
+
+      indices = [] of Int32
+      size = 0
+      @nodes.each_with_index do |node, index|
+        child = node.definition.try { |name| @subpatches[name] }
+        size += child ? child.program.size : 1
+        raise ArgumentError.new("Expanded patch limit is #{LIMIT} nodes") if size > LIMIT
+        next if index > @output
+        inputs = node.inputs.map { |source| source < 0 ? -1 : indices[source] }
+        if child
+          inline(child, node, inputs)
+        else
+          expose(node)
+          @program << node.copy_with(inputs: inputs)
+        end
+        indices << @program.size - 1
+      end
+    end
+
+    private def expose(node)
+      if node.op.parameter?
+        value, low, high = node.values
+        @ports << PatchPin.new(node.id, value, low, high, (high - low) / 1000)
+      elsif node.op.trigger?
+        @ports << PatchPin.event(node.id)
+      end
+    end
+
+    private def inline(child, instance, sources)
+      offset = @program.size
+      child.program.each do |unit|
+        inputs = unit.inputs.map { |index| index < 0 ? -1 : offset + index }
+        values = unit.values
+        if pin = child.ports.index { |port| port.name == unit.id }
+          inputs[0] = sources[pin]
+          if unit.op.parameter?
+            values = values.dup
+            values[0] = instance.values[pin]
+          end
+        end
+        @program << unit.copy_with(id: "#{instance.id}.#{unit.id}", inputs: inputs, values: values)
+      end
     end
 
     private def number(value)
@@ -149,7 +243,11 @@ module Garnet::Audio
     private def kind(id)
       raw = @raw[id]? || raise ArgumentError.new("Unknown patch node #{id}")
       name = raw["type"].as_s
-      PatchOp.values.find { |op| op.to_s.underscore == name } || raise ArgumentError.new("Unknown patch type #{name}")
+      if key = definition(id)
+        raise ArgumentError.new("Unknown subpatch #{key}") unless @subpatches.has_key?(key)
+        return PatchOp::Subpatch
+      end
+      PatchOp.values.find { |op| !op.subpatch? && op.to_s.underscore == name } || raise ArgumentError.new("Unknown patch type #{name}")
     end
 
     private def validate_nodes
@@ -172,7 +270,7 @@ module Garnet::Audio
       source, port = endpoint(edge["from"])
       target, input = endpoint(edge["to"])
       raise ArgumentError.new("Invalid output #{source}.#{port}") if port != "out" || kind(source).output?
-      pin = kind(target).pins.find { |entry| entry.name == input && entry.connect }
+      pin = pins(target).find { |entry| entry.name == input && entry.connect }
       raise ArgumentError.new("Invalid input #{target}.#{input}") unless pin
       unless pin.trigger == kind(source).event?
         raise ArgumentError.new("Cannot wire #{kind(source).output_type} to #{pin.port_type} input #{target}.#{input}")
@@ -187,16 +285,17 @@ module Garnet::Audio
       raise ArgumentError.new("Signal cycle at #{id}") unless @visiting.add?(id)
       op = kind(id)
       props = @raw[id]["properties"]?.try(&.as_h) || {} of String => JSON::Any
-      pins = op.pins
+      key = definition(id)
+      pins = node_pins(op, key)
       values = read_values(id, op, pins, props)
       inputs = pins.map do |pin|
         source = @links[{id, pin.name}]?
         source ? compile(source) : -1
       end
-      clip = props["clip"]?.try(&.as_s)
+      clip = props["clip"]?.try(&.as_s) if op.clip?
       raise ArgumentError.new("Select a clip for #{id}") if op.clip? && !clip.try(&.presence)
       @visiting.delete(id)
-      @nodes << PatchNode.new(id, op, values, inputs, clip)
+      @nodes << PatchNode.new(id, op, values, inputs, clip, key)
       @indices[id] = @nodes.size - 1
     end
 
