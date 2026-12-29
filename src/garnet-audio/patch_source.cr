@@ -15,10 +15,17 @@ module Garnet::Audio
       @value = 0.0
       @target = 0.0
       @remaining = 0
+      @started : Int64? = nil
+      @due : Float64? = nil
+      @hits : Array(Int64)?
+      getter? fired = false
+      getter hit_count = 0_i64
+      getter last_hit : Int64?
 
       def initialize(@node : PatchNode, units : Array(Unit), clips : Hash(String, Sound))
         @input = @node.inputs.map { |index| index < 0 ? nil : units[index] }
         @value = @node.values.first? || 0.0
+        @hits = Array(Int64).new(MAX_HITS) if @node.op.trigger?
         if name = @node.clip
           @clip = clips[name]? || raise ArgumentError.new("Missing patch clip #{name}")
         end
@@ -41,9 +48,61 @@ module Garnet::Audio
         end
       end
 
-      def step(time, rate, rng)
+      # Descending order keeps playback to a peek and a pop. Only the
+      # command path inserts, with storage reserved at voice creation.
+      def schedule(frame : Int64)
+        hits = @hits || raise ArgumentError.new("Not a trigger input")
+        index = hits.index { |deadline| deadline <= frame } || hits.size
+        return if hits[index]? == frame
+        raise ArgumentError.new("Too many pending triggers for #{@node.id}") if hits.size >= MAX_HITS
+        hits.insert(index, frame)
+      end
+
+      private def event(index)
+        @input[index].try(&.fired?) || false
+      end
+
+      private def external_hit(frame)
+        hits = @hits || return false
+        if hits.last? == frame
+          hits.pop
+          true
+        else
+          frame.zero? && @node.values[0] >= 0.5
+        end
+      end
+
+      private def timed_hit(frame, rate, repeat)
+        start = event(0) || (repeat && frame.zero? && !@input[0])
+        if event(1)
+          @due = nil
+        elsif start
+          @due = repeat ? frame.to_f64 : frame + input(2).clamp(0.0, 60.0) * rate
+        end
+        due = @due || return false
+        return false if due.round > frame
+        # Keep the unrounded deadline so fractional beats do not drift.
+        @due = repeat ? due + input(2).clamp(0.001, 60.0) * rate : nil
+        true
+      end
+
+      private def fire(op, frame, rate)
+        @fired = case op
+                 when .trigger?       then external_hit(frame)
+                 when .trigger_merge? then event(0) || event(1)
+                 else                      timed_hit(frame, rate, op.trigger_repeat?)
+                 end
+        if @fired
+          @last_hit = frame
+          @hit_count += 1
+        end
+      end
+
+      def step(frame, rate, rng)
         op = @node.op
         case op
+        when .trigger?, .trigger_merge?, .trigger_delay?, .trigger_repeat?
+          fire(op, frame, rate)
         when .parameter?
           if @remaining > 0
             @value += (@target - @value) / @remaining
@@ -54,10 +113,17 @@ module Garnet::Audio
           @left = @right = oscillator(op, rate)
         when .noise?
           @left = @right = rng.rand * 2.0 - 1.0
-        when .envelope?
-          @left = @right = envelope(time)
-        when .clip?
-          sample_clip(rate)
+        when .envelope?, .clip?
+          if event(2)
+            @phase = 0.0
+            @started = frame
+          end
+          return if @input[2] && !@started
+          if op.envelope?
+            @left = @right = envelope((frame - (@started || 0_i64)) / rate)
+          else
+            sample_clip(rate)
+          end
         else
           @left = process(op, false, rate)
           @right = process(op, true, rate)
@@ -128,6 +194,8 @@ module Garnet::Audio
       end
     end
 
+    MAX_HITS = 256
+
     getter frame = 0_i64
     @finished = false
 
@@ -137,6 +205,7 @@ module Garnet::Audio
 
     getter patch : SoundPatch
     @units = [] of Unit
+    @triggers = {} of String => Unit
     @parameters = {} of String => Unit
     @rng : Random
 
@@ -145,6 +214,7 @@ module Garnet::Audio
       @patch.nodes.each_with_index do |node, index|
         next if index > @patch.output && !node.op.parameter?
         unit = Unit.new(node, @units, clips)
+        @triggers[node.id] = unit if node.op.trigger?
         @parameters[node.id] = unit if node.op.parameter?
         @units << unit if index <= @patch.output
       end
@@ -153,6 +223,19 @@ module Garnet::Audio
     def parameter(name : String, value : Number, frames : Int32 = 0) : Nil
       unit = @parameters[name]? || raise ArgumentError.new("Unknown patch parameter #{name}")
       unit.set(value.to_f64, frames)
+    end
+
+    def trigger(name : String, *, at_frame : Int64? = nil) : Nil
+      unit = @triggers[name]? || raise ArgumentError.new("Unknown patch trigger #{name}")
+      at = at_frame || @frame
+      raise ArgumentError.new("Cannot schedule a trigger in the past") if at < @frame
+      unit.schedule(at)
+    end
+
+    def trigger_state
+      @units.each_with_object({} of String => NamedTuple(count: Int64, last_frame: Int64?)) do |unit, result|
+        result[unit.node.id] = {count: unit.hit_count, last_frame: unit.last_hit} if unit.node.op.event?
+      end
     end
 
     def render(output : Slice(Float32), sample_rate : Int32) : Int32
@@ -165,8 +248,7 @@ module Garnet::Audio
       end
       last = @units.last
       count.times do |i|
-        time = @frame / sample_rate
-        @units.each(&.step(time, sample_rate, @rng))
+        @units.each(&.step(@frame, sample_rate, @rng))
         output[i * 2] = last.left.to_f32
         output[i * 2 + 1] = last.right.to_f32
         @frame += 1
