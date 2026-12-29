@@ -22,5 +22,5 @@ dependencies:
     branch: main
   # Pure-Crystal audio codec decoding (WAV, FLAC, MP3 -> raw PCM).
   kino:
-    github: garnet-engine/kino
+    github: kino-cr/kino
     branch: main
