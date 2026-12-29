@@ -233,6 +233,62 @@ the mixer thread.
   `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
   lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
 
+### Play a variation pattern
+
+A group in a `.sfxbank.json` asset can include a `pattern` object. This
+example plays an indefinite sequence of footsteps on the effects bus.
+
+```json
+{
+  "version": 1,
+  "format": "garnet-sfx-bank-v1",
+  "groups": {
+    "step": {
+      "mode": "switch",
+      "switch_parameter": "ground",
+      "switch_cases": {"grass": 0, "rock": 1},
+      "entries": [{"sound": "grass.wav"}, {"sound": "rock.wav"}],
+      "pattern": {"count": 0, "interval": 0.4, "jitter": 0.05,
+                  "after_clip": false, "delay": 0.1, "seed": 42}
+    }
+  }
+}
+```
+
+Pass the loaded bank and a sound table keyed by the entry names to
+the game's `Audio::Output`. The cue covers the whole run, including the
+last clip. The ordinary `SfxBankPlayer#trigger` still plays just once.
+
+```crystal
+steps = output.play_pattern(bank, sounds, "step", parameters: {"ground" => "grass"})
+# On a change of terrain
+output.pattern_parameter(steps, "ground", "rock")
+# When the character stops
+output.stop(steps)
+```
+
+- `delay` and `interval` are in seconds, up to 10. By default the first
+  attempt is immediate and the interval is 0.4. Intervals start at 0.05.
+  With `after_clip`, the interval starts after the pitched, resampled
+  clip ends and may be zero for gapless playback.
+- `jitter` ranges from 0 to 0.9 and scales the interval symmetrically.
+  A seed makes timing and variation choices reproducible from a fresh
+  player. Omit it for a different run each time.
+- `count` is 1–128 attempts, default 8. Zero loops until stopped.
+  Cooldowns and voice limits consume attempts. A skipped gapless
+  trigger retries after 5 ms when more attempts remain.
+- Each output cue owns its player and sends one `CueFinished` event.
+  A run with every attempt suppressed reports `Skipped`. For shared
+  group limits, use `engine.bank_player(bank, sounds)` inside
+  `output.send` and keep that player on the mixer thread.
+- On the mixer owner, `player.start_pattern("step")` returns a
+  `BankPlayback` with attempt and skip counts. Pass a `BankPattern` as a
+  second argument for temporary overrides or `observer:` for per-attempt
+  results. Observers run synchronously during playback. Keep them short
+  and avoid reentering the mixer. Use `run.stop(tails: true)` to finish
+  sounds already in progress. Pattern voices do not enqueue individual
+  completion events.
+
 ### Schedule interactive music
 
 A music asset can include a `transitions` array. For example, this pair

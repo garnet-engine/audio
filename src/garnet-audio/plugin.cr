@@ -175,6 +175,27 @@ module Garnet::Audio
       cue
     end
 
+    # Starts the group's saved timing as one cue. Detach the group and
+    # its sound lookup before handing them to the mixer owner.
+    def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
+                     *, parameters : Hash(String, String) = {} of String => String) : Cue
+      group = bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
+      raise ArgumentError.new("No pattern saved for #{group_name}") unless group.pattern
+      copy = SfxBank.new({group_name => group.copy_with(entries: group.entries.dup, switch_cases: group.switch_cases.dup)})
+      clips = group.entries.to_h do |entry|
+        {entry.sound, sounds.fetch(entry.sound) { raise ArgumentError.new("Missing sound #{entry.sound}") }}
+      end
+      values = parameters.dup
+      cue = next_cue
+      send { |engine| engine.pattern_cue(cue, copy, clips, group_name, values) }
+      cue
+    end
+
+    # Update a switch for subsequent triggers without restarting the clock.
+    def pattern_parameter(cue : Cue, name : String, value : String) : Nil
+      send(&.pattern_parameter(cue, name, value))
+    end
+
     # Stops *cue* if it is still playing. Emits `CueFinished` with `Stopped`.
     def stop(cue : Cue) : Nil
       @pending << Op::Stop.new(cue)
@@ -337,6 +358,7 @@ module Garnet::Audio
     @buses = {} of Channel => Bus
     @voices = {} of UInt64 => Voice
     @cues = {} of Voice => Cue
+    @active_patterns = {} of Cue => BankPlayback
     @placements = {} of UInt64 => Placement
     @finished = [] of CueFinished | OutputError
     # Listeners arriving through `Op::Listeners` and `Op::ListenerAt`.
@@ -358,6 +380,15 @@ module Garnet::Audio
         route ||= @routes["sfx"]? if channel.effects?
         @buses[channel] = route || @mixer.bus
       end
+    end
+
+    # Resolve a bank against authored routes, falling back to the same
+    # built-in channels used by Output#play.
+    def bank_player(bank : SfxBank, sounds : Hash(String, Sound), *, seed : Int64? = nil) : SfxBankPlayer
+      routes = @routes.dup
+      @buses.each { |channel, target| routes[channel.to_s.underscore] ||= target }
+      routes["sfx"] ||= bus(Channel::Effects)
+      SfxBankPlayer.new(bank, sounds, @mixer, routes, seed: seed)
     end
 
     def bus(name : String) : Bus
@@ -404,6 +435,37 @@ module Garnet::Audio
       track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop) }
     end
 
+    # :nodoc:
+    def pattern_cue(cue, bank, clips, group, parameters) : Nil
+      @active_patterns[cue] = bank_player(bank, clips).start_pattern(group, parameters: parameters)
+    rescue ex
+      @finished << CueFinished.new(cue, :failed, ex.message || ex.class.name)
+    end
+
+    # :nodoc:
+    def pattern_parameter(cue, name, value) : Nil
+      if run = @active_patterns[cue]?
+        run.parameters[name] = value
+      end
+    end
+
+    private def finish_pattern(cue, run)
+      if run.playing?
+        run.stop
+        @finished << CueFinished.new(cue, :stopped)
+      else
+        @finished << CueFinished.new(cue, run.skipped == run.attempts ? CompletionKind::Skipped : CompletionKind::Finished)
+      end
+    end
+
+    private def stop_cue(cue)
+      if run = @active_patterns.delete(cue)
+        finish_pattern(cue, run)
+      elsif active = voice(cue)
+        @mixer.stop(active)
+      end
+    end
+
     # Applies one `Output` command. A failure becomes an `OutputError` (or a
     # failed `CueFinished`) returned by the next `#drain`.
     def apply(command : Output::Command) : Nil
@@ -416,7 +478,7 @@ module Garnet::Audio
       in Output::Op::ListenerAt then add_listener(command.listener)
       in Output::Op::Stream
         stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping)
-      in Output::Op::Stop          then voice(command.cue).try { |voice| @mixer.stop(voice) }
+      in Output::Op::Stop          then stop_cue(command.cue)
       in Output::Op::Gain          then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
       in Output::Op::Pan           then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }
       in Output::Op::Pitch         then voice(command.cue).try { |voice| @mixer.pitch(voice, command.pitch) }
@@ -449,6 +511,11 @@ module Garnet::Audio
     # :nodoc:
     # Moves completions and errors into *into*, freeing voice capacity.
     def drain(into : Array(CueFinished | OutputError)) : Nil
+      @active_patterns.reject! do |cue, run|
+        next false if run.playing?
+        finish_pattern(cue, run)
+        true
+      end
       into.concat(@finished)
       @finished.clear
       @mixer.drain_events do |completion|
@@ -462,6 +529,7 @@ module Garnet::Audio
 
     # :nodoc:
     def close : Nil
+      @active_patterns.clear
       @mixer.close
     end
 

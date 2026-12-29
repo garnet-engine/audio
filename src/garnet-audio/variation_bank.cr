@@ -1,5 +1,6 @@
 require "json"
 require "./mixer"
+require "./bank_pattern"
 
 module Garnet::Audio
   # Selection mode for a `SfxGroup` inside a `SfxBank` (`garnet-sfx-bank-v1`).
@@ -60,12 +61,14 @@ module Garnet::Audio
     cooldown_seconds : Float64 = 0.0,
     max_voices : Int32 = 8,
     switch_parameter : String? = nil,
-    switch_cases : Hash(String, Int32) = {} of String => Int32 do
+    switch_cases : Hash(String, Int32) = {} of String => Int32,
+    pattern : BankPattern? = nil do
     def validate : Nil
       raise ArgumentError.new("SFX group name cannot be empty") if name.strip.empty?
       raise ArgumentError.new("SFX group #{name} must have at least one variation") if entries.empty?
       raise ArgumentError.new("SFX group #{name} cooldown must be >= 0") if cooldown_seconds < 0.0
       raise ArgumentError.new("SFX group #{name} max_voices must be > 0") if max_voices <= 0
+      pattern.try(&.validate)
       switch_cases.each do |key, idx|
         unless 0 <= idx < entries.size
           raise ArgumentError.new("SFX group #{name} switch case #{key} index #{idx} out of range")
@@ -89,6 +92,7 @@ module Garnet::Audio
         "entries"          => JSON::Any.new(entries.map(&.to_json_any)),
       }
       switch_parameter.try { |param| fields["switch_parameter"] = JSON::Any.new(param) }
+      pattern.try { |settings| fields["pattern"] = settings.to_json_any }
       fields["switch_cases"] = JSON::Any.new(cases) unless cases.empty?
       JSON::Any.new(fields)
     end
@@ -116,6 +120,7 @@ module Garnet::Audio
         max_voices: obj["max_voices"]?.try(&.as_i?) || 8,
         switch_parameter: obj["switch_parameter"]?.try(&.as_s?),
         switch_cases: cases,
+        pattern: obj["pattern"]?.try { |raw| BankPattern.from_json_any(raw) },
       )
       group.validate
       group
@@ -196,38 +201,65 @@ module Garnet::Audio
       @rng = seed ? Random.new(seed) : Random.new
     end
 
+    getter last_skip : String?
+
+    # Start a saved group pattern or preview explicit settings without
+    # altering the bank. The observer runs synchronously on the mixer owner.
+    def start_pattern(group_name : String, pattern : BankPattern? = nil, *,
+                      parameters : Hash(String, String) = {} of String => String,
+                      observer : Proc(BankAttempt, Nil)? = nil) : BankPlayback
+      group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
+      settings = pattern || group.pattern || raise ArgumentError.new("No pattern saved for #{group_name}")
+      settings.validate
+      group.entries.each { |entry| @sounds.fetch(entry.sound) { raise ArgumentError.new("Missing sound #{entry.sound}") } }
+      run = BankPlayback.new(self, @mixer, @sounds, group_name, settings, parameters.dup, observer)
+      @mixer.schedule_pattern(run, @buses[group.bus]? || @mixer.master)
+      run
+    end
+
     # Triggers group *group_name*, returning `nil` if suppressed by cooldown or
     # voice limit.
     def trigger(group_name : String, *, parameters : Hash(String, String) = {} of String => String,
                 gain_scale : Float32 = 1.0_f32, pan : Float32 = 0.0_f32) : BankPlayResult?
+      attempt(group_name, parameters, gain_scale, pan, @rng, notify: true)
+    end
+
+    # :nodoc:
+    def attempt(group_name, parameters, gain_scale, pan, rng, *, notify : Bool) : BankPlayResult?
       group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
+      @last_skip = nil
       state = @states[group_name] ||= GroupState.new
       now = @mixer.sample_clock
 
       if group.cooldown_seconds > 0.0 && (last = state.last_played_frame)
         min_frames = (group.cooldown_seconds * @mixer.sample_rate).round.to_u64
-        return if now - last < min_frames
+        return suppress("Cooldown") if now - last < min_frames
       end
 
       state.active_voices.select! { |voice| @mixer.active?(voice) }
-      return if state.active_voices.size >= group.max_voices
+      return suppress("Group voice limit") if state.active_voices.size >= group.max_voices
+      return suppress("Mixer full") unless @mixer.voice_available?
 
-      entry_idx = pick_entry_index(group, state, parameters)
+      entry_idx = pick_entry_index(group, state, parameters, rng)
       entry = group.entries[entry_idx]
       sound = @sounds[entry.sound]? || raise ArgumentError.new("Sound #{entry.sound} not loaded in SfxBankPlayer")
       bus = @buses[group.bus]? || @mixer.master
 
-      gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter).clamp(0_f32, 1_f32)
-      pitch = apply_jitter(group.pitch * entry.pitch, group.pitch_jitter).clamp(0.1_f32, 4.0_f32)
+      gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter, rng).clamp(0_f32, 1_f32)
+      pitch = apply_jitter(group.pitch * entry.pitch, group.pitch_jitter, rng).clamp(0.1_f32, 4.0_f32)
 
-      voice = @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan)
+      voice = @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan, notify: notify)
       state.last_index = entry_idx
       state.last_played_frame = now
       state.active_voices << voice
       BankPlayResult.new(voice, entry.sound, entry_idx, gain, pitch)
     end
 
-    private def pick_entry_index(group : SfxGroup, state : GroupState, parameters : Hash(String, String)) : Int32
+    private def suppress(reason) : Nil
+      @last_skip = reason
+    end
+
+    private def pick_entry_index(group : SfxGroup, state : GroupState, parameters : Hash(String, String), rng) : Int32
       case group.mode
       in .sequence?
         idx = state.sequence_index % group.entries.size
@@ -238,18 +270,18 @@ module Garnet::Audio
         val = param ? parameters[param]? : nil
         (val && group.switch_cases[val]?) || 0
       in .random?
-        pick_weighted(group.entries, exclude: nil)
+        pick_weighted(group.entries, rng, exclude: nil)
       in .weighted_no_repeat?
         exclude = group.entries.size > 1 ? state.last_index : nil
-        pick_weighted(group.entries, exclude: exclude)
+        pick_weighted(group.entries, rng, exclude: exclude)
       end
     end
 
-    private def pick_weighted(entries : Array(VariationEntry), *, exclude : Int32?) : Int32
+    private def pick_weighted(entries : Array(VariationEntry), rng, *, exclude : Int32?) : Int32
       total = 0.0
       entries.each_with_index { |entry, idx| total += entry.weight unless idx == exclude }
       return 0 if total <= 0.0
-      roll = @rng.rand * total
+      roll = rng.rand * total
       accum = 0.0
       entries.each_with_index do |entry, idx|
         next if idx == exclude
@@ -259,9 +291,9 @@ module Garnet::Audio
       entries.size - 1
     end
 
-    private def apply_jitter(base : Float32, jitter : Float32) : Float32
+    private def apply_jitter(base : Float32, jitter : Float32, rng) : Float32
       return base if jitter <= 0_f32
-      offset = (@rng.rand * 2.0 - 1.0).to_f32 * jitter
+      offset = (rng.rand * 2.0 - 1.0).to_f32 * jitter
       base + offset
     end
   end
