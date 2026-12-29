@@ -103,6 +103,7 @@ module Garnet::Audio
 
     private class Playback
       getter sound : Sound, bus : Int32
+      getter? notify : Bool
       getter loop_frames : Tuple(Int32, Int32)?
       getter gain_param : Parameter
       getter pitch_param : Parameter
@@ -110,13 +111,15 @@ module Garnet::Audio
       getter occlusion_param : Parameter
       property start : UInt64
       property pending_clock : ClockTime?
-      property cursor = 0_f64
+      # Store source position in units of 1 / mixer sample rate.
+      # A 44.1 kHz voice advances by 44100 exact units at normal pitch.
+      property phase = 0_f64
       property occ_l = 0_f32
       property occ_r = 0_f32
 
       def initialize(@sound : Sound, @bus : Int32, @start : UInt64, gain : Float32,
                      pitch : Float32, pan : Float32, @loop_frames : Tuple(Int32, Int32)?,
-                     @pending_clock : ClockTime? = nil)
+                     @pending_clock : ClockTime? = nil, @notify : Bool = true)
         @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
         @pitch_param = Parameter.new(pitch.to_f64, min: 0.001, max: 64.0)
         @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
@@ -488,6 +491,7 @@ module Garnet::Audio
     @events = [] of Completion
     @spare_events = [] of Completion
     @finished = [] of Completion
+    @patterns = [] of BankPlayback
     getter sample_rate : Int32
     getter sample_clock = 0_u64
 
@@ -717,7 +721,7 @@ module Garnet::Audio
     def play(sound : Sound, bus : Bus = master, gain : Number = 1_f32, pitch : Number = 1_f32,
              pan : Number = 0_f32, at : UInt64 = sample_clock,
              loop_frames : Tuple(Int32, Int32)? = nil,
-             start_time : StartTime = StartTime.immediate) : Voice
+             start_time : StartTime = StartTime.immediate, *, notify : Bool = true) : Voice
       gain_f, pitch_f, pan_f = gain.to_f32, pitch.to_f32, pan.to_f32
       check_owner
       check_bus(bus)
@@ -729,7 +733,7 @@ module Garnet::Audio
         raise ArgumentError.new("Loop points must enclose a nonempty range within the sound")
       end
       voice = reserve_voice
-      @voices[voice] = Playback.new(sound, bus.index, start_frame, gain_f, pitch_f, pan_f, loop_frames, pending_clock)
+      @voices[voice] = Playback.new(sound, bus.index, start_frame, gain_f, pitch_f, pan_f, loop_frames, pending_clock, notify)
       voice
     end
 
@@ -806,6 +810,9 @@ module Garnet::Audio
 
     def close : Nil
       check_owner
+      until @patterns.empty?
+        @patterns.pop.stop(tails: true)
+      end
       @voices.each_value { |state| close_voice_state(state) }
       @voices.clear
       @events.clear
@@ -839,7 +846,7 @@ module Garnet::Audio
       unless 0 <= frame < state.limit
         raise ArgumentError.new("Seek frame is outside the playback range")
       end
-      state.cursor = frame.to_f64
+      state.phase = frame.to_f64 * @sample_rate
     end
 
     def gain(bus : Bus, gain : Number) : Nil
@@ -1015,10 +1022,49 @@ module Garnet::Audio
       end
     end
 
+    # :nodoc:
+    def schedule_pattern(run : BankPlayback, bus : Bus) : Nil
+      check_owner
+      check_bus(bus)
+      raise Error.new("Too many concurrent bank patterns") if @patterns.size >= @max_voices
+      run.tick if run.next_frame == @sample_clock
+      enqueue_pattern(run) if run.repeating?
+    end
+
+    # :nodoc:
+    def cancel_pattern(run : BankPlayback) : Nil
+      check_owner
+      @patterns.delete(run)
+    end
+
+    # Keep equal deadlines in registration order for deterministic limits.
+    private def enqueue_pattern(run)
+      index = @patterns.index { |other| other.next_frame > run.next_frame } || @patterns.size
+      @patterns.insert(index, run)
+    end
+
     # Fill a caller-owned interleaved stereo block and advance the sample clock.
     def render(output : Slice(Float32)) : Nil
       check_owner
       raise ArgumentError.new("Stereo buffer requires an even number of samples") unless output.size.even?
+      rendered = 0
+      while run = @patterns.first?
+        frames = run.next_frame - @sample_clock
+        break if frames >= output.size // 2
+        count = frames.to_i
+        if count > 0
+          render_segment(output[0, count * 2], rendered)
+          output = output[count * 2..]
+          rendered += count
+        end
+        @patterns.shift
+        run.tick
+        enqueue_pattern(run) if run.repeating?
+      end
+      render_segment(output, rendered)
+    end
+
+    private def render_segment(output, rendered)
       frames = output.size // 2
       finish = @sample_clock + frames.to_u64
       output.fill(0_f32)
@@ -1026,7 +1072,7 @@ module Garnet::Audio
       step_clocks_and_modulators(frames, finish)
       bus_slices = @buses.map(&.ensure_buffer(output.size))
       render_voices(bus_slices, frames, finish)
-      process_buses(bus_slices, output, frames, finish)
+      process_buses(bus_slices, output, frames, finish, rendered)
       finalize_finished_voices
       output.map! { |sample| sample.clamp(-1_f32, 1_f32) }
       @sample_clock = finish
@@ -1070,7 +1116,7 @@ module Garnet::Audio
     end
 
     private def process_buses(bus_slices : Array(Slice(Float32)), output : Slice(Float32),
-                              frames : Int32, finish : UInt64) : Nil
+                              frames : Int32, finish : UInt64, rendered : Int32) : Nil
       @bus_order.each do |bus_idx|
         group = @buses[bus_idx]
         buf = bus_slices[bus_idx]
@@ -1079,7 +1125,7 @@ module Garnet::Audio
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: false)
-        group.meter = measure_meter(buf, frames)
+        group.meter = measure_meter(buf, frames, group.meter, rendered)
         if bus_idx == 0
           output.copy_from(buf)
         else
@@ -1094,6 +1140,7 @@ module Garnet::Audio
       @finished.each do |event|
         if state = @voices.delete(event.voice)
           close_voice_state(state)
+          next if state.is_a?(Playback) && !state.notify?
         end
         @events << event
       end
@@ -1138,12 +1185,19 @@ module Garnet::Audio
       end
     end
 
-    private def measure_meter(buf : Slice(Float32), frames : Int32) : BusMeter
+    private def measure_meter(buf : Slice(Float32), frames : Int32, previous : BusMeter, rendered : Int32) : BusMeter
       return BusMeter.new if frames == 0
       peak_l = 0_f32
       peak_r = 0_f32
       sum_l = 0.0
       sum_r = 0.0
+      # Meters cover the caller's complete block, including earlier segments.
+      if rendered > 0
+        peak_l = previous.peak_left
+        peak_r = previous.peak_right
+        sum_l = previous.rms_left.to_f64 ** 2 * rendered
+        sum_r = previous.rms_right.to_f64 ** 2 * rendered
+      end
       frames.times do |frame|
         left = buf[frame * 2]
         right = buf[frame * 2 + 1]
@@ -1154,13 +1208,15 @@ module Garnet::Audio
         sum_l += left.to_f64 * left.to_f64
         sum_r += right.to_f64 * right.to_f64
       end
+      frames += rendered
       BusMeter.new(peak_l, peak_r, ::Math.sqrt(sum_l / frames).to_f32, ::Math.sqrt(sum_r / frames).to_f32)
     end
 
     private def mix(state : Playback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      rate_ratio = state.sound.sample_rate.to_f64 / sample_rate.to_f64
-      cursor = state.cursor
+      phase = state.phase
       limit = state.limit
+      end_phase = limit.to_f64 * @sample_rate
+      source_rate = state.sound.sample_rate.to_f64
       loop_frames = state.loop_frames
       while offset < frames
         frame_clock = @sample_clock + offset.to_u64
@@ -1170,16 +1226,18 @@ module Garnet::Audio
         current_occ = state.occlusion_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         left = current_gain * (1_f32 - {current_pan, 0_f32}.max)
         right = current_gain * (1_f32 + {current_pan, 0_f32}.min)
+        cursor = phase / @sample_rate
         write_sound_sample(state, cursor, limit, loop_frames, output, offset, left, right, current_occ)
         offset += 1
-        cursor += current_pitch * rate_ratio
-        if cursor >= limit
+        phase += current_pitch * source_rate
+        if phase >= end_phase
           return offset unless loop_frames
           first, last = loop_frames
-          cursor = first + (cursor - first) % (last - first)
+          loop_start = first.to_f64 * @sample_rate
+          phase = loop_start + (phase - loop_start) % ((last - first).to_f64 * @sample_rate)
         end
       end
-      state.cursor = cursor
+      state.phase = phase
       nil
     end
 
