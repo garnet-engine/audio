@@ -367,3 +367,46 @@ with zero for immediate response. Reduction applies after the target's
 inserts and before its sends. The sidechain carries no audio. Routing cycles
 are rejected across parent, send and detector connections. Inspect the
 current linear multiplier with `mixer.duck_gain(bus)`.
+
+### Play a procedural sound patch
+
+A `.soundpatch.json` asset describes a stereo signal graph. Create one in
+Workshop's Sound tab or load the JSON with `Garnet::Audio::SoundPatch.from_json`.
+With the audio plugin, the starter patch exposes its pitch in hertz.
+
+```crystal
+patch = Garnet::Audio::SoundPatch.from_json(File.read("assets/audio/chime.soundpatch.json"))
+cue = output.play_patch(patch, parameters: {"pitch" => 330.0})
+output.patch_parameter(cue, "pitch", 660.0, frames: 2400)
+# Stop a sustained patch when its game object disappears.
+output.stop(cue)
+```
+
+Parameters use the node ID as their stable key. Each play gets its own
+oscillators, filter history, seeded noise and parameter ramps. A ramp lasts
+the specified number of mixer frames, so 2,400 frames take 50 ms at 48 kHz.
+Duration is in seconds, up to 600. Zero sustains until stopped. The output
+routes to the named mixer bus, defaulting to `sfx`. For clip nodes pass a
+second argument to `play_patch`, a hash mapping each authored clip path to
+its decoded `Sound`. Only clips feeding the output need to be loaded.
+
+The v1 format uses a `nodes` object keyed by ID and an `edges` array.
+An edge such as `{"from":["tone","out"],"to":["output","signal"]}`
+replaces the destination's fixed input value. A minimal playable file is
+
+```json
+{
+  "format": "garnet-sound-patch-v1", "version": 1, "duration": 0.25,
+  "nodes": {
+    "tone": {"type":"sine","properties":{"frequency":440}},
+    "output": {"type":"output","properties":{"gain":0.1}}
+  },
+  "edges": [{"from":["tone","out"],"to":["output","signal"]}]
+}
+```
+
+`PatchOp#pins` describes each node's defaults, ranges and connectable inputs.
+A patch has one output and at most 128 nodes. Loading rejects cycles, duplicate
+input drivers, invalid ports and invalid settings even in disconnected branches.
+To render offline use `Headless` or pass a fresh `PatchSource` to
+`Mixer#play_source` for each voice.
