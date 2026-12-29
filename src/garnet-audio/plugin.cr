@@ -275,7 +275,7 @@ module Garnet::Audio
       else
         snapshot.bus_gains.each do |name, target|
           channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
-          volume(channel, target, tween) if channel
+          volume(channel, target, snapshot.tween_for(name, tween)) if channel
         end
       end
     end
@@ -430,7 +430,7 @@ module Garnet::Audio
       snapshot.bus_gains.each do |name, gain|
         channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
         target = @routes[name]? || (bus(channel) if channel)
-        @mixer.set_bus_gain(target, gain, tween) if target
+        @mixer.set_bus_gain(target, gain, snapshot.tween_for(name, tween)) if target
       end
       @mixer.apply_controls(snapshot, @routes, tween)
     end

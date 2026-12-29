@@ -1,3 +1,5 @@
+require "./mix_curve"
+
 module Garnet::Audio
   alias ClockId = UInt32
   alias ModulatorId = UInt32
@@ -19,7 +21,7 @@ module Garnet::Audio
     getter power_f : Float64
     getter power_i : Int32
 
-    def initialize(@kind : Kind = Kind::Linear, @power_f : Float64 = 1.0, @power_i : Int32 = 1)
+    def initialize(@kind : Kind = Kind::Linear, @power_f : Float64 = 1.0, @power_i : Int32 = 1, @mix_curve : MixCurve? = nil)
     end
 
     Linear     = new(Kind::Linear)
@@ -63,8 +65,20 @@ module Garnet::Audio
       new(Kind::InOutPowi, power_i: val)
     end
 
+    def with_curve(curve : MixCurve) : self
+      Easing.new(kind, power_f, power_i, curve)
+    end
+
     def apply(progress : Float64) : Float64
       clamped = progress.clamp(0.0, 1.0)
+      if curve = @mix_curve
+        return curve.apply(clamped) if curve.influence == 1.0
+        return curve.apply(clamped, base_progress(clamped))
+      end
+      base_progress(clamped)
+    end
+
+    private def base_progress(clamped : Float64) : Float64
       case @kind
       in .linear?      then clamped
       in .in_powf?     then clamped ** @power_f

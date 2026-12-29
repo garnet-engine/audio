@@ -396,11 +396,27 @@ on a mixer with a send from sfx to Hall and reverb in Hall's first slot:
 ```json
 {
   "name": "Cavern",
-  "bus_gains": {},
-  "sends": [{"bus": "sfx", "target": "Hall", "gain": 0.7}],
-  "inserts": [{"bus": "Hall", "index": 0, "type": "reverb", "param": "mix", "value": 0.8}]
+  "bus_gains": {"sfx": 0.6},
+  "gain_curves": {"sfx": {"early": 0, "late": 0}},
+  "sends": [{"bus": "sfx", "target": "Hall", "gain": 0.7,
+             "curve": {"early": 1, "late": 1}}],
+  "inserts": [{"bus": "Hall", "index": 0, "type": "reverb", "param": "mix", "value": 0.8,
+               "curve": {"early": 0, "late": 1}}]
 }
 ```
+
+Each captured control can shape its own transition into the snapshot.
+In this example, halfway through the fade the sfx gain has moved 12.5%
+of the way, the send 87.5% and the reverb mix 50%. The controls share
+the scheduled start and duration. Instant recall still sets the final values.
+
+`early` and `late` are the heights of cubic Bézier handles at one third
+and two thirds of the fade. Both heights and optional `influence` (default 1)
+range from 0 to 1. A control without a curve uses the transition easing.
+With game parameters or weighted blends the same weights mix the curves,
+including the default easing for any missing share. Curves affect timing
+only. In Crystal, assign `snapshot.curves["sfx"] = MixCurve.new(0.0, 0.0)`
+or use a `SendTarget` or `InsertTarget` key for the other controls.
 
 Use `EffectConfig.live_control?(type, param)` to check a setting.
 Delay length, lookahead, impulse construction, smoothing time, waveshaper
