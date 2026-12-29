@@ -3,10 +3,22 @@ require "./sound_source"
 
 module Garnet::Audio
   # The editor builds its pins and value controls from this same catalogue.
-  record PatchPin, name : String, default : Float64, min : Float64, max : Float64, step : Float64 = 0.01, connect : Bool = true
+  record PatchPin, name : String, default : Float64, min : Float64, max : Float64, step : Float64 = 0.01, connect : Bool = true, trigger : Bool = false do
+    def self.event(name = "trigger")
+      new(name, 0.0, 0.0, 0.0, trigger: true)
+    end
+
+    def port_type
+      trigger ? "trigger" : "signal"
+    end
+  end
 
   enum PatchOp
     Parameter
+    Trigger
+    TriggerRepeat
+    TriggerDelay
+    TriggerMerge
     Sine
     Triangle
     Pulse
@@ -23,7 +35,16 @@ module Garnet::Audio
     Pan
     Output
 
+    def event?
+      trigger? || trigger_repeat? || trigger_delay? || trigger_merge?
+    end
+
+    def output_type
+      event? ? "trigger" : "signal"
+    end
+
     def category : String
+      return "Trigger" if event?
       case self
       when .parameter?, .lfo?, .envelope?               then "Control"
       when .sine?, .triangle?, .pulse?, .noise?, .clip? then "Source"
@@ -37,6 +58,14 @@ module Garnet::Audio
       signal = PatchPin.new("signal", 0.0, -1.0, 1.0)
       hz = PatchPin.new("frequency", 440.0, 0.0, 20000.0, 1.0)
       case self
+      in .trigger?
+        [PatchPin.new("on_play", 0.0, 0.0, 1.0, 1.0, false)]
+      in .trigger_repeat?
+        [PatchPin.event("start"), PatchPin.event("stop"), PatchPin.new("interval", 0.5, 0.001, 60.0, 0.001)]
+      in .trigger_delay?
+        [PatchPin.event, PatchPin.event("cancel"), PatchPin.new("delay", 0.25, 0.0, 60.0, 0.001)]
+      in .trigger_merge?
+        [PatchPin.event("a"), PatchPin.event("b")]
       in .parameter?
         [PatchPin.new("value", 0.5, -20000.0, 20000.0, connect: false),
          PatchPin.new("minimum", 0.0, -20000.0, 20000.0, connect: false),
@@ -44,9 +73,9 @@ module Garnet::Audio
       in .sine?, .triangle? then [hz]
       in .pulse?            then [hz, PatchPin.new("width", 0.5, 0.01, 0.99)]
       in .noise?            then [] of PatchPin
-      in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false)]
+      in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false), PatchPin.event]
       in .lfo?              then [PatchPin.new("frequency", 2.0, 0.0, 100.0), PatchPin.new("depth", 0.5, 0.0, 1.0)]
-      in .envelope?         then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0)]
+      in .envelope?         then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0), PatchPin.event]
       in .add?, .multiply?, .mix?
         list = [PatchPin.new("a", 0.0, -20000.0, 20000.0), PatchPin.new("b", multiply? ? 1.0 : 0.0, -20000.0, 20000.0)]
         list << PatchPin.new("blend", 0.5, 0.0, 1.0) if mix?
@@ -143,8 +172,10 @@ module Garnet::Audio
       source, port = endpoint(edge["from"])
       target, input = endpoint(edge["to"])
       raise ArgumentError.new("Invalid output #{source}.#{port}") if port != "out" || kind(source).output?
-      unless kind(target).pins.any? { |pin| pin.name == input && pin.connect }
-        raise ArgumentError.new("Invalid input #{target}.#{input}")
+      pin = kind(target).pins.find { |entry| entry.name == input && entry.connect }
+      raise ArgumentError.new("Invalid input #{target}.#{input}") unless pin
+      unless pin.trigger == kind(source).event?
+        raise ArgumentError.new("Cannot wire #{kind(source).output_type} to #{pin.port_type} input #{target}.#{input}")
       end
       key = {target, input}
       raise ArgumentError.new("Multiple sources for #{target}.#{input}") if @links.has_key?(key)
@@ -172,7 +203,7 @@ module Garnet::Audio
     private def read_values(id, op, pins, props)
       props.each_key do |key|
         next if op.clip? && key == "clip"
-        raise ArgumentError.new("Unknown property #{id}.#{key}") unless pins.any? { |pin| pin.name == key }
+        raise ArgumentError.new("Unknown property #{id}.#{key}") unless pins.any? { |pin| pin.name == key && !pin.trigger }
       end
       values = pins.map do |pin|
         raw = props[pin.name]?

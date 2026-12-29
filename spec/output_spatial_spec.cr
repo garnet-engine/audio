@@ -172,6 +172,20 @@ describe A::Plugin do
     world.add_plugin(plugin)
     plugin.headless.should be_nil
     output = world.resource(A::Output)
+    errors = [] of String
+    world.on_event(A::OutputError) { |event| errors << event.message }
+
+    # Device discovery happens on the mixer thread before its first tick.
+    # Wait for either real playback or the device-less clock to advance
+    # before measuring delivery of a spatial cue.
+    startup = Time.instant + 10.seconds
+    while output.sample_clock.zero?
+      world.frame(0.01_f32)
+      break unless output.sample_clock.zero?
+      fail "Mixer clock did not start. Audio errors: #{errors.inspect}" if Time.instant >= startup
+      sleep 2.milliseconds
+    end
+
     skipped = [] of A::CueFinished
     world.schedule.add(:post_update) { |w, _| w.events(A::CueFinished) { |event| skipped << event } }
     output.listeners = {listener}
@@ -181,7 +195,11 @@ describe A::Plugin do
       world.frame(0.01_f32)
       sleep 2.milliseconds
     end
+    if skipped.empty?
+      fail "Missing spatial cue completion at mixer frame #{output.sample_clock}. Audio errors: #{errors.inspect}"
+    end
     skipped.should eq([A::CueFinished.new(cue, :skipped)])
-    world.close
+  ensure
+    world.try(&.close)
   end
 end

@@ -23,7 +23,134 @@ module SoundPatchSpec
     pcm
   end
 
+  def self.trigger_tree
+    doc = tree
+    doc["nodes"].as_h["hit"] = JSON.parse(%({"type":"trigger"}))
+    doc["nodes"].as_h["tone"] = JSON.parse(%({"type":"envelope","properties":{"attack":0,"decay":0.0001}}))
+    doc["edges"].as_a << JSON.parse(%({"from":["hit","out"],"to":["tone","trigger"]}))
+    doc
+  end
+
   describe A::SoundPatch do
+    it "fires out of order and adjacent hits on their exact voice frames across render blocks" do
+      patch = A::SoundPatch.from_json(trigger_tree)
+      source = A::PatchSource.new(patch)
+      [10, 3, 4, 10].each { |frame| source.trigger("hit", at_frame: frame.to_i64) }
+      game = A::Headless.new
+      cue = game.output.play_patch(patch)
+      game.output.play_patch(patch) # no triggers on this voice
+      [3, 4, 10].each { |frame| game.output.patch_trigger(cue, "hit", at_frame: frame.to_i64) }
+      pcm = render(source, 4).to_a + render(source, 13).to_a
+      game.render(17).to_a.should eq(pcm)
+      pcm.each_slice(2).map(&.first).to_a.each_with_index do |value, i|
+        if i.in?(3, 4, 10)
+          value.should eq(0.25)
+        elsif i < 3 || i == 9 || i >= 15
+          value.should eq(0)
+        else
+          value.should be < 0.25
+        end
+      end
+      source.trigger("hit")
+      render(source, 1).first.should eq(0.25)
+      expect_raises(ArgumentError, /past/) { source.trigger("hit", at_frame: 2_i64) }
+      expect_raises(ArgumentError, /trigger/) { source.trigger("level") }
+    ensure
+      game.try(&.close)
+    end
+
+    it "restarts stereo clip playback after silence and stops a repeating trigger on the beat" do
+      doc = trigger_tree
+      nodes = doc["nodes"].as_h
+      nodes["tone"] = JSON.parse(%({"type":"clip","properties":{"clip":"bell"}}))
+      nodes["train"] = JSON.parse(%({"type":"trigger_repeat","properties":{"interval":0.001}}))
+      nodes["end"] = JSON.parse(%({"type":"trigger"}))
+      doc["edges"].as_a.last.as_h["to"] = JSON.parse(%(["train","start"]))
+      doc["edges"].as_a << JSON.parse(%({"from":["end","out"],"to":["train","stop"]}))
+      doc["edges"].as_a << JSON.parse(%({"from":["train","out"],"to":["tone","trigger"]}))
+      clip = A::Sound.new(Slice[1_f32, -1_f32, 0.5_f32, 0.0_f32], 48000)
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc), {"bell" => clip})
+      source.trigger("hit", at_frame: 5_i64)
+      source.trigger("end", at_frame: 101_i64)
+      pcm = render(source, 53).to_a + render(source, 100).to_a
+      pcm.each_slice(2).each_with_index do |pair, i|
+        expected = case i
+                   when 5, 53 then [0.25, -0.25]
+                   when 6, 54 then [0.125, 0.0]
+                   else            [0.0, 0.0]
+                   end
+        pair.should eq(expected)
+      end
+    end
+
+    it "keeps fractional periods, delays each beat and merges coincident events" do
+      doc = trigger_tree
+      nodes = doc["nodes"].as_h
+      nodes["train"] = JSON.parse(%({"type":"trigger_repeat","properties":{"interval":0.0010125}}))
+      nodes["later"] = JSON.parse(%({"type":"trigger_delay","properties":{"delay":0.00025}}))
+      nodes["either"] = JSON.parse(%({"type":"trigger_merge"}))
+      edges = doc["edges"].as_a
+      edges.last.as_h["to"] = JSON.parse(%(["either","a"]))
+      edges << JSON.parse(%({"from":["train","out"],"to":["later","trigger"]}))
+      edges << JSON.parse(%({"from":["later","out"],"to":["either","b"]}))
+      edges << JSON.parse(%({"from":["either","out"],"to":["tone","trigger"]}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      source.trigger("hit", at_frame: 12_i64)
+      source.trigger("hit", at_frame: 16_i64)
+      pcm = render(source, 240)
+      (0...240).select { |i| pcm[2*i] == 0.25 }.should eq([12, 16, 61, 109, 158, 206])
+    end
+
+    it "rounds exact half frames to the nearest even frame without accumulating error" do
+      doc = trigger_tree
+      doc["nodes"].as_h["hit"] = JSON.parse(%({"type":"trigger_repeat","properties":{"interval":0.001953125}}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      # 32,000 / 512 = 62.5 frames per hit.
+      pcm = Slice(Float32).new(502)
+      source.render(pcm, 32000)
+      (0...251).select { |i| pcm[2 * i] == 0.25 }.should eq([0, 62, 125, 188, 250])
+    end
+
+    it "rearms and cancels a delayed hit without leaking events into another cue" do
+      doc = trigger_tree
+      doc["nodes"].as_h["cancel"] = JSON.parse(%({"type":"trigger"}))
+      doc["nodes"].as_h["later"] = JSON.parse(%({"type":"trigger_delay","properties":{"delay":0.00025}}))
+      edges = doc["edges"].as_a
+      edges.last.as_h["to"] = JSON.parse(%(["later","trigger"]))
+      edges << JSON.parse(%({"from":["cancel","out"],"to":["later","cancel"]}))
+      edges << JSON.parse(%({"from":["later","out"],"to":["tone","trigger"]}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      [0, 2, 30].each { |frame| source.trigger("hit", at_frame: frame.to_i64) }
+      source.trigger("cancel", at_frame: 42_i64)
+      pcm = render(source, 60)
+      (0...60).select { |i| pcm[2*i] == 0.25 }.should eq([14])
+      source.trigger_state["later"].should eq({count: 1_i64, last_frame: 14_i64})
+    end
+
+    it "coalesces play and manual hits and bounds the number of scheduled events" do
+      doc = trigger_tree
+      doc["nodes"]["hit"].as_h["properties"] = JSON.parse(%({"on_play":1}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      A::PatchSource::MAX_HITS.times { |i| source.trigger("hit", at_frame: i.to_i64) }
+      source.trigger("hit")
+      expect_raises(ArgumentError, /Too many/) { source.trigger("hit", at_frame: 999_i64) }
+      render(source, 1).first.should eq(0.25)
+      source.trigger_state["hit"][:count].should eq(1)
+      source.trigger("hit", at_frame: 999_i64)
+    end
+
+    it "rejects signal and event wiring mistakes and constant trigger properties" do
+      doc = trigger_tree
+      doc["edges"].as_a.last.as_h["from"] = JSON.parse(%(["level","out"]))
+      expect_raises(ArgumentError, /trigger/) { A::SoundPatch.from_json(doc) }
+      doc = trigger_tree
+      doc["edges"].as_a.first.as_h["from"] = JSON.parse(%(["hit","out"]))
+      expect_raises(ArgumentError, /trigger/) { A::SoundPatch.from_json(doc) }
+      doc = trigger_tree
+      doc["nodes"]["tone"]["properties"].as_h["trigger"] = JSON::Any.new(1_i64)
+      expect_raises(ArgumentError, /trigger/) { A::SoundPatch.from_json(doc) }
+    end
+
     it "orders dependencies and changes one playing cue without affecting another" do
       patch = A::SoundPatch.from_json(tree)
       game = A::Headless.new

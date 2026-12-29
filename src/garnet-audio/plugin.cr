@@ -189,6 +189,11 @@ module Garnet::Audio
       send(&.patch_parameter(cue, name, value.to_f64, frames))
     end
 
+    # The frame is relative to this voice. Omit it for the next rendered sample.
+    def patch_trigger(cue : Cue, name : String, *, at_frame : Int64? = nil) : Nil
+      send(&.patch_trigger(cue, name, at_frame))
+    end
+
     # Starts the group's saved timing as one cue. Detach the group and
     # its sound lookup before handing them to the mixer owner.
     def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
@@ -476,6 +481,11 @@ module Garnet::Audio
     # :nodoc:
     def patch_parameter(cue, name, value, frames) : Nil
       @patches[cue]?.try(&.parameter(name, value, frames))
+    end
+
+    # :nodoc:
+    def patch_trigger(cue, name, at_frame) : Nil
+      @patches[cue]?.try(&.trigger(name, at_frame: at_frame))
     end
 
     # :nodoc:

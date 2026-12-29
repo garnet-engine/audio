@@ -437,6 +437,39 @@ routes to the named mixer bus, defaulting to `sfx`. For clip nodes pass a
 second argument to `play_patch`, a hash mapping each authored clip path to
 its decoded `Sound`. Only clips feeding the output need to be loaded.
 
+#### Fire events inside a patch
+
+Connect a `trigger` node's `out` to the `trigger` input of a clip or
+envelope. A wired node waits silently for the first hit and restarts
+on each hit. Leave that port unwired for the usual start on play.
+One trigger can drive several nodes. Event and signal wires are typed
+separately. Trigger pins have no numeric property.
+
+```crystal
+# The patch contains a Trigger node with ID "strike".
+cue = output.play_patch(patch)
+output.patch_trigger(cue, "strike")
+output.patch_trigger(cue, "strike", at_frame: 24000_i64)
+```
+
+Omitting the frame fires on the next sample rendered after the command
+arrives. An explicit frame counts from zero in this voice, in mixer frames.
+Queue events ahead of playback. A past frame, unknown or disconnected
+trigger, or more than 256 pending frames per input raises an argument error
+on `PatchSource` and produces an `OutputError` through the plugin. Hits at
+the same frame coalesce. Stopping the voice discards pending hits.
+
+- `trigger` fires manually and optionally at frame zero (`on_play: 1`).
+- `trigger_repeat` fires immediately at `start`, then once per `interval`
+  in seconds (0.001–60, sampled at each hit). An unwired start runs from
+  frame zero. A new start resets the beat. `stop` wins on the same frame.
+  The clock keeps fractional frames, rounding each deadline to the nearest
+  sample with ties to even.
+- `trigger_delay` schedules one hit after `delay` seconds (0–60). A new
+  `trigger` replaces a pending hit. `cancel` wins on the same frame.
+- `trigger_merge` fires on either `a` or `b`. Inspect counts and last
+  fired frames with `PatchSource#trigger_state` on the mixer owner.
+
 The v1 format uses a `nodes` object keyed by ID and an `edges` array.
 An edge such as `{"from":["tone","out"],"to":["output","signal"]}`
 replaces the destination's fixed input value. A minimal playable file is
