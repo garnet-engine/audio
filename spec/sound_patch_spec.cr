@@ -31,6 +31,111 @@ module SoundPatchSpec
     doc
   end
 
+  def self.layered
+    JSON.parse(<<-JSON)
+      {"format":"garnet-sound-patch-v1","version":1,
+       "subpatches":{"bell":{"patch":#{trigger_tree.to_json}}},
+       "nodes":{
+         "first":{"type":"patch:bell","properties":{"level":0.5}},
+         "second":{"type":"patch:bell"},
+         "sum":{"type":"add"},
+         "out":{"type":"output","properties":{"gain":1}}
+       },"edges":[
+         {"from":["first","out"],"to":["sum","a"]},
+         {"from":["second","out"],"to":["sum","b"]},
+         {"from":["sum","out"],"to":["out","signal"]}
+       ]}
+      JSON
+  end
+
+  describe "Reusable patch nodes" do
+    it "shares one definition while keeping independent triggers, overrides and voice state" do
+      patch = A::SoundPatch.from_json(layered)
+      JSON.parse(patch.to_json).should eq(layered)
+      patch.program.size.should eq(10)
+      game = A::Headless.new
+      cue = game.output.play_patch(patch)
+      game.output.patch_trigger(cue, "first.hit")
+      game.output.patch_trigger(cue, "second.hit", at_frame: 10_i64)
+      game.render(10).first.should eq(0.5)
+      game.render(10).first.should eq(0.25)
+      game.output.patch_parameter(cue, "first.level", 0.125)
+      game.output.patch_trigger(cue, "first.hit")
+      game.output.patch_trigger(cue, "second.hit")
+      game.render(1).first.should eq(0.375)
+    ensure
+      game.try(&.close)
+    end
+
+    it "binds typed controls to parent wires, clamps inputs and leaves other instances independent" do
+      doc = layered
+      doc["nodes"].as_h["fire"] = JSON.parse(%({"type":"trigger"}))
+      doc["nodes"].as_h["gain"] = JSON.parse(%({"type":"parameter","properties":{"maximum":4,"value":2}}))
+      doc["edges"].as_a << JSON.parse(%({"from":["fire","out"],"to":["second","hit"]}))
+      doc["edges"].as_a << JSON.parse(%({"from":["gain","out"],"to":["second","level"]}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      expect_raises(ArgumentError) { source.parameter("second.level", 0.5) }
+      expect_raises(ArgumentError) { source.trigger("second.hit") }
+      source.trigger("fire")
+      render(source, 10).first.should eq(1)
+      source.parameter("gain", 0.125)
+      source.trigger("fire")
+      render(source, 10).first.should eq(0.125)
+      source.trigger("first.hit")
+      render(source, 10).first.should eq(0.5)
+      doc["edges"].as_a.last.as_h["from"] = JSON.parse(%(["fire","out"]))
+      expect_raises(ArgumentError, /trigger/) { A::SoundPatch.from_json(doc) }
+    end
+
+    it "expands nested patches once, preserving the outer lifetime and qualified controls" do
+      doc = layered
+      doc["subpatches"]["bell"].as_h["patch"] = layered
+      doc["nodes"]["first"].as_h.delete("properties")
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      render(source, 600).all?(&.zero?).should be_true
+      source.trigger("second.first.hit")
+      render(source, 1).first.should eq(0.5)
+      source.trigger_state["second.first.hit"][:last_frame].should eq(600)
+    end
+
+    it "keeps channel separation and clip cursors independent on overlapping instances" do
+      doc = layered
+      doc["subpatches"]["bell"]["patch"]["nodes"].as_h["tone"] = JSON.parse(%({"type":"clip","properties":{"clip":"tap.wav"}}))
+      clip = A::Sound.new(Slice[1_f32, 0_f32, 0_f32, -1_f32], 48000)
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc), {"tap.wav" => clip})
+      source.trigger("first.hit")
+      source.trigger("second.hit", at_frame: 1_i64)
+      render(source, 3).to_a.should eq([0.5, 0, 0.25, -0.5, 0, -0.25])
+    end
+
+    it "bounds nesting and checks unused definitions" do
+      doc = tree
+      A::SoundPatch::MAX_DEPTH.times do
+        outer = tree
+        outer.as_h["subpatches"] = JSON.parse({x: {patch: doc}}.to_json)
+        doc = outer
+      end
+      A::SoundPatch.from_json(doc)
+      doc["subpatches"]["x"]["patch"].as_h["subpatches"] = doc["subpatches"].clone
+      expect_raises(ArgumentError, /depth/) { A::SoundPatch.from_json(doc) }
+    end
+
+    it "validates missing definitions, overrides, cycles and expansion budgets even off the audible path" do
+      doc = layered
+      doc["subpatches"].as_h.clear
+      expect_raises(ArgumentError, /subpatch/) { A::SoundPatch.from_json(doc) }
+      doc = layered
+      doc["nodes"]["first"]["properties"].as_h["level"] = JSON::Any.new(4_i64)
+      expect_raises(ArgumentError, /first.level/) { A::SoundPatch.from_json(doc) }
+      doc = layered
+      doc["edges"].as_a << JSON.parse(%({"from":["sum","out"],"to":["second","level"]}))
+      expect_raises(ArgumentError, /cycle/) { A::SoundPatch.from_json(doc) }
+      doc = layered
+      40.times { |i| doc["nodes"].as_h["extra#{i}"] = doc["nodes"]["second"].clone }
+      expect_raises(ArgumentError, /limit/) { A::SoundPatch.from_json(doc) }
+    end
+  end
+
   describe A::SoundPatch do
     it "fires out of order and adjacent hits on their exact voice frames across render blocks" do
       patch = A::SoundPatch.from_json(trigger_tree)
