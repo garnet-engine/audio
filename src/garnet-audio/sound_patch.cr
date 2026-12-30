@@ -27,6 +27,7 @@ module Garnet::Audio
     Clip
     Lfo
     Envelope
+    Adsr
     Add
     Multiply
     Mix
@@ -44,7 +45,7 @@ module Garnet::Audio
       event? ? "trigger" : "signal"
     end
 
-    # A Clip produces audio and independent timing events. The editor and
+    # Clips and envelopes produce signals and timing events. The editor and
     # compiler use the same names and types for all source ports.
     def output_ports : Hash(String, String)
       return {} of String => String if output?
@@ -53,6 +54,10 @@ module Garnet::Audio
         ports["finished"] = "trigger"
         ports["looped"] = "trigger"
         ports["stopped"] = "trigger"
+      elsif adsr?
+        ports["peak"] = "trigger"
+        ports["sustained"] = "trigger"
+        ports["finished"] = "trigger"
       end
       ports
     end
@@ -60,7 +65,7 @@ module Garnet::Audio
     def category : String
       return "Trigger" if event?
       case self
-      when .parameter?, .lfo?, .envelope?               then "Control"
+      when .parameter?, .lfo?, .envelope?, .adsr?       then "Control"
       when .sine?, .triangle?, .pulse?, .noise?, .clip? then "Source"
       when .add?, .multiply?, .mix?                     then "Math"
       when .output?                                     then "Output"
@@ -91,6 +96,15 @@ module Garnet::Audio
       in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false), PatchPin.event, PatchPin.event("stop")]
       in .lfo?              then [PatchPin.new("frequency", 2.0, 0.0, 100.0), PatchPin.new("depth", 0.5, 0.0, 1.0)]
       in .envelope?         then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0), PatchPin.event]
+      in .adsr?
+        [PatchPin.new("attack", 0.01, 0.0, 10.0, 0.001),
+         PatchPin.new("decay", 0.1, 0.0, 10.0, 0.001),
+         PatchPin.new("sustain", 0.65, 0.0, 1.0),
+         PatchPin.new("release", 0.25, 0.0, 10.0, 0.001),
+         PatchPin.event, PatchPin.event("note_off"),
+         PatchPin.new("attack_curve", 1.0, 0.1, 8.0),
+         PatchPin.new("decay_curve", 1.0, 0.1, 8.0),
+         PatchPin.new("release_curve", 1.0, 0.1, 8.0)]
       in .add?, .multiply?, .mix?
         list = [PatchPin.new("a", 0.0, -20000.0, 20000.0), PatchPin.new("b", multiply? ? 1.0 : 0.0, -20000.0, 20000.0)]
         list << PatchPin.new("blend", 0.5, 0.0, 1.0) if mix?

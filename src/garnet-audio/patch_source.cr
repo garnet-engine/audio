@@ -20,6 +20,79 @@ module Garnet::Audio
       end
     end
 
+    # Shared with the inspector. Fraction runs from 0 to 1 within one stage.
+    def self.adsr_level(start : Float64, target : Float64, fraction : Float64, curve : Float64)
+      amount = curve == 1.0 ? fraction : fraction ** curve
+      start + (target - start) * amount
+    end
+
+    private class Adsr
+      private enum Stage
+        Idle
+        Attack
+        Decay
+        Sustain
+        Release
+      end
+
+      @peak : Pulse
+      @sustained : Pulse
+      @finished : Pulse
+      @stage = Stage::Idle
+      @start = 0_i64
+      @length = 0_i64
+      @from = 0.0
+      @target = 0.0
+      @curve = 1.0
+
+      def initialize(id, events)
+        @peak = events["#{id}.peak"] = Pulse.new
+        @sustained = events["#{id}.sustained"] = Pulse.new
+        @finished = events["#{id}.finished"] = Pulse.new
+      end
+
+      private def level(frame)
+        elapsed = frame - @start
+        return @target if elapsed >= @length
+        PatchSource.adsr_level(@from, @target, elapsed / @length, @curve)
+      end
+
+      private def ramp(stage, frame, rate, seconds, target, curve)
+        @from = level(frame)
+        @stage = stage
+        @start = frame
+        @length = (seconds.clamp(0.0, 10.0) * rate).round.to_i64
+        @target = target
+        @curve = curve.clamp(0.1, 8.0)
+      end
+
+      # Read each control only at the stage transition. Handle new hits
+      # before deadlines so a retrigger cancels even a just-due finish.
+      def step(frame, rate, hit, lift, &)
+        if lift
+          unless @stage.idle? || @stage.release?
+            ramp(Stage::Release, frame, rate, yield(3), 0.0, yield(8))
+          end
+        elsif hit
+          ramp(Stage::Attack, frame, rate, yield(0), 1.0, yield(6))
+        end
+
+        # Both attack and decay may finish on this very sample.
+        if @stage.attack? && frame >= @start + @length
+          @peak.fire(frame)
+          ramp(Stage::Decay, frame, rate, yield(1), yield(2).clamp(0.0, 1.0), yield(7))
+        end
+        if @stage.decay? && frame >= @start + @length
+          @sustained.fire(frame)
+          @stage = Stage::Sustain
+        elsif @stage.release? && frame >= @start + @length
+          @finished.fire(frame)
+          @stage = Stage::Idle
+        end
+        level(frame)
+      end
+    end
+
     private class Unit
       getter left = 0.0
       getter right = 0.0
@@ -41,6 +114,7 @@ module Garnet::Audio
       @finished : Pulse?
       @looped : Pulse?
       @stopped : Pulse?
+      @adsr : Adsr?
       @playing = false
 
       def initialize(@node : PatchNode, units : Array(Unit), clips, streams, events)
@@ -54,6 +128,7 @@ module Garnet::Audio
         @value = @node.values.first? || 0.0
         @hits = Array(Int64).new(MAX_HITS) if @node.live_trigger?
         @pulse = events[@node.id] = Pulse.new if @node.op.event?
+        @adsr = Adsr.new(@node.id, events) if @node.op.adsr?
         if name = @node.clip
           @finished = events["#{@node.id}.finished"] = Pulse.new
           @looped = events["#{@node.id}.looped"] = Pulse.new
@@ -151,11 +226,20 @@ module Garnet::Audio
           @started = frame if event(2, frame)
           return if @input[2] && !@started
           @left = @right = envelope((frame - (@started || 0_i64)) / rate)
+        when .adsr?
+          step_adsr(frame, rate)
         when .clip?
           sample_clip(frame, rate)
         else
           @left = process(op, false, rate)
           @right = process(op, true, rate)
+        end
+      end
+
+      private def step_adsr(frame, rate)
+        hit = event(4, frame) || (frame.zero? && !@input[4])
+        if adsr = @adsr
+          @left = @right = adsr.step(frame, rate, hit, event(5, frame)) { |index| input(index) }
         end
       end
 
