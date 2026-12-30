@@ -6,6 +6,24 @@ private def tone(frames = 480)
 end
 
 describe Garnet::Audio::Plugin do
+  it "starts and retunes a pitched stream through queued output commands" do
+    file = File.tempfile(".wav")
+    file.close
+    recording = Garnet::Audio::Recording.new(48000, 1)
+    recording.append(Slice[0.25_f32, 0.5_f32, 0.75_f32, 1_f32])
+    recording.write_wav(file.path, bits: 32)
+    game = Garnet::Audio::Headless.new
+    expect_raises(ArgumentError) { game.output.stream(file.path, pitch: 0) }
+    cue = game.output.stream(file.path, pitch: 0.5)
+    game.render(2).should eq(Slice[0.25_f32, 0.25_f32, 0.375_f32, 0.375_f32])
+    game.output.pitch(cue, 2)
+    game.render(2).should eq(Slice[0.5_f32, 0.5_f32, 1_f32, 1_f32])
+    game.events.should eq([Garnet::Audio::CueFinished.new(cue, :finished)])
+  ensure
+    game.try(&.close)
+    file.try(&.delete)
+  end
+
   it "streams only the selected region on the game output" do
     file = File.tempfile(".wav")
     file.close

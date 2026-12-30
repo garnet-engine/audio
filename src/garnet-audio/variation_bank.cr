@@ -197,7 +197,8 @@ module Garnet::Audio
     @states = {} of String => GroupState
 
     def initialize(@bank : SfxBank, @sounds : Hash(String, Sound), @mixer : Mixer,
-                   @buses : Hash(String, Bus) = {} of String => Bus, *, seed : Int64? = nil)
+                   @buses : Hash(String, Bus) = {} of String => Bus, *, seed : Int64? = nil,
+                   @streams : Hash(String, MusicStream) = {} of String => MusicStream)
       @rng = seed ? Random.new(seed) : Random.new
     end
 
@@ -211,10 +212,46 @@ module Garnet::Audio
       group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       settings = pattern || group.pattern || raise ArgumentError.new("No pattern saved for #{group_name}")
       settings.validate
-      group.entries.each { |entry| @sounds.fetch(entry.sound) { raise ArgumentError.new("Missing sound #{entry.sound}") } }
-      run = BankPlayback.new(self, @mixer, @sounds, group_name, settings, parameters.dup, observer, intensity)
+      group.entries.each { |entry| clip(entry.sound, settings.after_clip) }
+      run = BankPlayback.new(self, @mixer, group_name, settings, parameters.dup, observer, intensity)
       @mixer.schedule_pattern(run, @buses[group.bus]? || @mixer.master)
       run
+    end
+
+    private def clip(name, measured = false)
+      sound = @sounds[name]?
+      stream = @streams[name]?
+      raise ArgumentError.new("Multiple sources for #{name}") if sound && stream
+      return sound if sound
+      raise ArgumentError.new("Missing sound #{name}") unless stream
+      raise ArgumentError.new("Invalid streaming path for #{name}") if stream.path.includes?('\0')
+      if measured && !stream.frames
+        raise ArgumentError.new("Measure stream #{name} for after_clip timing")
+      end
+      if stream.sample_rate && stream.sample_rate != @mixer.sample_rate
+        raise ArgumentError.new("Measure stream #{name} at the mixer sample rate")
+      end
+      stream
+    end
+
+    # :nodoc:
+    def duration_frames(result : BankPlayResult) : UInt64
+      sound = clip(result.sound_id, true)
+      if sound.is_a?(Sound)
+        (sound.frames.to_f64 * @mixer.sample_rate / (sound.sample_rate.to_f64 * result.pitch)).ceil.to_u64
+      else
+        frames = sound.frames || raise ArgumentError.new("Missing stream duration")
+        (frames.to_f64 / result.pitch).ceil.to_u64
+      end
+    end
+
+    private def play_entry(sound : Sound, bus, gain, pitch, pan, notify)
+      @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan, notify: notify)
+    end
+
+    private def play_entry(stream : MusicStream, bus, gain, pitch, pan, notify)
+      region = stream.frames.try { |frames| StreamRegion.new(0, frames) }
+      @mixer.play_stream(stream.path, bus: bus, gain: gain, pitch: pitch, pan: pan, region: region)
     end
 
     # Triggers group *group_name*, returning `nil` if suppressed by cooldown or
@@ -242,13 +279,13 @@ module Garnet::Audio
 
       entry_idx = pick_entry_index(group, state, parameters, rng)
       entry = group.entries[entry_idx]
-      sound = @sounds[entry.sound]? || raise ArgumentError.new("Sound #{entry.sound} not loaded in SfxBankPlayer")
+      sound = clip(entry.sound)
       bus = @buses[group.bus]? || @mixer.master
 
       gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter, rng).clamp(0_f32, 1_f32)
       pitch = apply_jitter(group.pitch * entry.pitch * pitch_scale, group.pitch_jitter, rng).clamp(0.1_f32, 4.0_f32)
 
-      voice = @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan, notify: notify)
+      voice = play_entry(sound, bus, gain, pitch, pan, notify)
       state.last_index = entry_idx
       state.last_played_frame = now
       state.active_voices << voice

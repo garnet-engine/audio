@@ -51,7 +51,7 @@ module Garnet::Audio
       record Place, cue : Cue, position : Position, range : Float64, gain : Float32, falloff : Falloff?
       record Listeners, count : Int32
       record ListenerAt, listener : Listener
-      record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool, region : StreamRegion?
+      record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool, region : StreamRegion?, pitch : Float32 = 1_f32
       record Stop, cue : Cue
       record Gain, cue : Cue, gain : Float32
       record Pan, cue : Cue, pan : Float32
@@ -169,12 +169,14 @@ module Garnet::Audio
 
     # Streams the file at *path* on *channel* (music by default). See `Mixer#play_stream`.
     def stream(path : Path | String, channel : Channel = Channel::Music, *, gain raw_gain : Number = 1_f32,
-               pan raw_pan : Number = 0_f32, loop : Bool = false, region : StreamRegion? = nil) : Cue
+               pan raw_pan : Number = 0_f32, loop : Bool = false, region : StreamRegion? = nil, pitch raw_pitch : Number = 1_f32) : Cue
       gain, pan = raw_gain.to_f32, raw_pan.to_f32
+      pitch = raw_pitch.to_f32
+      check_pitch(pitch)
       check_gain(gain)
       check_pan(pan)
       cue = next_cue
-      @pending << Op::Stream.new(cue, path.to_s, channel, gain, pan, loop, region)
+      @pending << Op::Stream.new(cue, path.to_s, channel, gain, pan, loop, region, pitch)
       cue
     end
 
@@ -200,17 +202,26 @@ module Garnet::Audio
     # Starts the group's saved timing as one cue. Detach the group and
     # its sound lookup before handing them to the mixer owner.
     def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
-                     *, parameters : Hash(String, String) = {} of String => String, intensity : Float64 = 0.0) : Cue
+                     *, parameters : Hash(String, String) = {} of String => String, intensity : Float64 = 0.0,
+                     streams : Hash(String, MusicStream) = {} of String => MusicStream) : Cue
       BankPattern.check_intensity(intensity)
       group = bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       raise ArgumentError.new("No pattern saved for #{group_name}") unless group.pattern
       copy = SfxBank.new({group_name => group.copy_with(entries: group.entries.dup, switch_cases: group.switch_cases.dup)})
-      clips = group.entries.to_h do |entry|
-        {entry.sound, sounds.fetch(entry.sound) { raise ArgumentError.new("Missing sound #{entry.sound}") }}
+      clips = {} of String => Sound
+      files = {} of String => MusicStream
+      group.entries.each do |entry|
+        name = entry.sound
+        if sound = sounds[name]?
+          raise ArgumentError.new("Multiple sources for #{name}") if streams.has_key?(name)
+          clips[name] = sound
+        else
+          files[name] = streams.fetch(name) { raise ArgumentError.new("Missing sound #{name}") }
+        end
       end
       values = parameters.dup
       cue = next_cue
-      send { |engine| engine.pattern_cue(cue, copy, clips, group_name, values, intensity) }
+      send { |engine| engine.pattern_cue(cue, copy, clips, group_name, values, intensity, files) }
       cue
     end
 
@@ -245,7 +256,7 @@ module Garnet::Audio
       @pending << Op::Pan.new(cue, pan)
     end
 
-    # Changes the pitch of a playing in-memory cue.
+    # Changes the pitch of a playing clip or stream.
     def pitch(cue : Cue, pitch raw_pitch : Number) : Nil
       pitch = raw_pitch.to_f32
       check_pitch(pitch)
@@ -417,11 +428,12 @@ module Garnet::Audio
 
     # Resolve a bank against authored routes, falling back to the same
     # built-in channels used by Output#play.
-    def bank_player(bank : SfxBank, sounds : Hash(String, Sound), *, seed : Int64? = nil) : SfxBankPlayer
+    def bank_player(bank : SfxBank, sounds : Hash(String, Sound), *, seed : Int64? = nil,
+                    streams : Hash(String, MusicStream) = {} of String => MusicStream) : SfxBankPlayer
       routes = @routes.dup
       @buses.each { |channel, target| routes[channel.to_s.underscore] ||= target }
       routes["sfx"] ||= bus(Channel::Effects)
-      SfxBankPlayer.new(bank, sounds, @mixer, routes, seed: seed)
+      SfxBankPlayer.new(bank, sounds, @mixer, routes, seed: seed, streams: streams)
     end
 
     def bus(name : String) : Bus
@@ -465,8 +477,8 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool, region : StreamRegion?) : Nil
-      track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop, region: region) }
+    def stream_cue(cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, loop : Bool, region : StreamRegion?, pitch : Float32 = 1_f32) : Nil
+      track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop, region: region, pitch: pitch) }
     end
 
     # :nodoc:
@@ -492,8 +504,8 @@ module Garnet::Audio
     end
 
     # :nodoc:
-    def pattern_cue(cue, bank, clips, group, parameters, intensity) : Nil
-      @active_patterns[cue] = bank_player(bank, clips).start_pattern(group, parameters: parameters, intensity: intensity)
+    def pattern_cue(cue, bank, clips, group, parameters, intensity, streams) : Nil
+      @active_patterns[cue] = bank_player(bank, clips, streams: streams).start_pattern(group, parameters: parameters, intensity: intensity)
     rescue ex
       @finished << CueFinished.new(cue, :failed, ex.message || ex.class.name)
     end
@@ -514,6 +526,8 @@ module Garnet::Audio
       if run.playing?
         run.stop
         @finished << CueFinished.new(cue, :stopped)
+      elsif error = run.error
+        @finished << CueFinished.new(cue, :failed, error)
       else
         @finished << CueFinished.new(cue, run.skipped == run.attempts ? CompletionKind::Skipped : CompletionKind::Finished)
       end
@@ -538,7 +552,7 @@ module Garnet::Audio
       in Output::Op::Listeners  then expect_listeners(command.count)
       in Output::Op::ListenerAt then add_listener(command.listener)
       in Output::Op::Stream
-        stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping, command.region)
+        stream_cue(command.cue, command.path, command.channel, command.gain, command.pan, command.looping, command.region, command.pitch)
       in Output::Op::Stop          then stop_cue(command.cue)
       in Output::Op::Gain          then voice(command.cue).try { |voice| @mixer.gain(voice, command.gain) }
       in Output::Op::Pan           then voice(command.cue).try { |voice| @mixer.pan(voice, command.pan) }

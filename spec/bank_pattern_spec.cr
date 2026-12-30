@@ -268,3 +268,120 @@ module BankPatternSpec
     end
   end
 end
+
+module BankPatternSpec
+  def self.stream_file(frames = 480)
+    file = File.tempfile(".wav")
+    file.close
+    recording = A::Recording.new(48_000, 2)
+    recording.append(Slice(Float32).new(frames * 2, 0.25_f32))
+    recording.write_wav(file.path, bits: 32)
+    file
+  end
+
+  describe "Streamed variations" do
+    it "matches a PCM bank across mixed gapless variations with a one-voice budget" do
+      file = stream_file
+      pattern = Pattern.new(count: 8, interval: 0.0, after_clip: true)
+      group = bank(pattern).groups["tap"].copy_with(max_voices: 1)
+      asset = A::SfxBank.new({"tap" => group})
+      stream = A::MusicStream.measure(file.path)
+      mixer = A::Mixer.new(max_voices: 1)
+      player = A::SfxBankPlayer.new(asset, {"b" => sounds["b"]}, mixer, streams: {"a" => stream})
+      events = [] of A::BankAttempt
+      run = player.start_pattern("tap", observer: ->(event : A::BankAttempt) { events << event; nil })
+      expected = A::Mixer.new(max_voices: 1)
+      A::SfxBankPlayer.new(asset, sounds, expected).start_pattern("tap")
+      {1, 239, 321, 68, 1611}.each do |frames|
+        render(mixer, frames).should eq(render(expected, frames))
+      end
+      events.map(&.frame).should eq([0, 240, 560, 800, 1120, 1360, 1680, 1920])
+      run.playing?.should be_false
+      run.skipped.should eq(0)
+      mixer.drain_events.should be_empty
+    ensure
+      mixer.try(&.close)
+      expected.try(&.close)
+      file.try(&.delete)
+    end
+
+    it "streams a long manual trigger without loading PCM and closes it on stop" do
+      file = stream_file(A::SAMPLE_RATE * 60 + 1)
+      mixer = A::Mixer.new
+      player = A::SfxBankPlayer.new(bank, {} of String => A::Sound, mixer, streams: {"a" => A::MusicStream.new(file.path)})
+      result = player.trigger("tap") || fail "Expected a streamed voice"
+      result.pitch.should eq(2)
+      render(mixer, 400).last.should eq(0.25_f32)
+      {% if flag?(:garnet_profile) %}
+        mixer.profile_snapshot.streams.should eq(1)
+        mixer.profile_snapshot.clip_bytes.should eq(0)
+        mixer.profile_snapshot.stream_buffer_bytes.should eq(4096 * 8)
+      {% end %}
+      mixer.stop(result.voice)
+      mixer.drain_events.first.kind.stopped?.should be_true
+    ensure
+      mixer.try(&.close)
+      file.try(&.delete)
+    end
+
+    it "rejects ambiguous clips and requires accurate measurements for after-clip timing" do
+      file = stream_file
+      asset = bank(Pattern.new(count: 3, interval: 0.0, after_clip: true))
+      mixer = A::Mixer.new
+      clips = {"b" => sounds["b"]}
+      files = {"a" => A::MusicStream.new(file.path)}
+      expect_raises(ArgumentError, "Multiple sources") { A::SfxBankPlayer.new(asset, sounds, mixer, streams: files).start_pattern("tap") }
+      expect_raises(ArgumentError, "Measure stream") { A::SfxBankPlayer.new(asset, clips, mixer, streams: files).start_pattern("tap") }
+      files["a"] = A::MusicStream.measure(file.path, 24000)
+      expect_raises(ArgumentError, "mixer sample rate") { A::SfxBankPlayer.new(asset, clips, mixer, streams: files).start_pattern("tap") }
+      mixer.voice_count.should eq(0)
+    ensure
+      mixer.try(&.close)
+      file.try(&.delete)
+    end
+
+    it "rejects invalid stream paths before scheduling delayed triggers" do
+      mixer = A::Mixer.new
+      files = {"a" => A::MusicStream.new("bad\0path")}
+      player = A::SfxBankPlayer.new(bank(Pattern.new(count: 2, delay: 0.1)), {"b" => sounds["b"]}, mixer, streams: files)
+      expect_raises(ArgumentError, "Invalid streaming path") { player.start_pattern("tap") }
+    ensure
+      mixer.try(&.close)
+    end
+
+    it "detaches the queued stream table and finishes one game cue per pattern" do
+      file = stream_file
+      game = A::Headless.new
+      files = {"a" => A::MusicStream.measure(file.path)}
+      asset = bank(Pattern.new(count: 2, interval: 0.0, after_clip: true))
+      cue = game.output.play_pattern(asset, {"b" => sounds["b"]}, "tap", streams: files)
+      files.clear
+      game.render(240).last.should eq(0.25_f32)
+      game.events.should be_empty
+      game.render(320).first.should eq(0.5_f32)
+      game.events.should eq([A::CueFinished.new(cue, :finished)])
+    ensure
+      game.try(&.close)
+      file.try(&.delete)
+    end
+
+    it "reports a file lost before a delayed trigger without disrupting unrelated audio" do
+      game = A::Headless.new
+      files = {"a" => A::MusicStream.new(File.tempname("missing-variation"))}
+      asset = bank(Pattern.new(count: 0, delay: 0.1))
+      cue = game.output.play_pattern(asset, {"b" => sounds["b"]}, "tap", streams: files)
+      game.render(4800)
+      game.events.should be_empty
+      game.output.play(sounds["b"])
+      game.render(64).first.should eq(0.5_f32)
+      event = game.events.first.as(A::CueFinished)
+      event.cue.should eq(cue)
+      event.kind.failed?.should be_true
+      event.error.should match(/Could not open audio stream/)
+      game.render(48000)
+      game.events.size.should eq(1)
+    ensure
+      game.try(&.close)
+    end
+  end
+end
