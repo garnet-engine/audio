@@ -207,3 +207,35 @@ require "../src/garnet-audio/plugin"
     end
   end
 {% end %}
+
+{% if flag?(:garnet_profile) %}
+  it "records virtual clips separately from scheduled clips and follows the same cue on promotion" do
+    world = Garnet::World.new
+    config = Garnet::Audio::MixerConfig.new(max_real_clips: 1)
+    world.add_plugin(Garnet::Audio::Plugin.new(device: false, mixer_config: config))
+    recorder = Garnet::Profile::Recorder.new(window: 4)
+    recorder.attach(world)
+    output = world.resource(Garnet::Audio::Output)
+    sound = Garnet::Audio::Sound.new(Slice(Float32).new(960, 0.5_f32))
+    surf = output.play(sound, :ambience, loop_frames: {0, 480})
+    output.profile_emitter(surf, world.spawn(Garnet::Name.new("Surf")))
+    blocker = output.play(sound, :dialogue, priority: 2)
+    output.play(sound, delay: 1.second, priority: 3)
+    2.times do |i|
+      output.stop(blocker) if i == 1
+      start = Time.instant
+      world.frame(0.002_f32)
+      recorder.end_frame(world, start)
+    end
+    session = recorder.session
+    rows = session.audio_voices.select { |row| row.cue == surf.id }
+    rows.map(&.state.to_s).should eq(["Virtual", "Playing"])
+    rows.map(&.voice).uniq.size.should eq(1)
+    rows.map { |row| session.name(row.name || raise "missing name") }.uniq.should eq(["Surf"])
+    audio_counters(session, 0)["audio.virtual_clips"].should eq(1)
+    audio_counters(session, 0)["audio.scheduled"].should eq(1)
+    audio_counters(session, 1)["audio.virtual_clips"].should eq(0)
+  ensure
+    world.try &.close
+  end
+{% end %}

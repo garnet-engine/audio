@@ -277,7 +277,7 @@ module Garnet::Audio
   # Serializable bus strip in `.mixer.json`.
   record BusConfig, name : String, parent : String = "master", gain : Float32 = 1.0_f32,
     effects : Array(EffectConfig) = [] of EffectConfig,
-    sends : Array(SendConfig) = [] of SendConfig, duck : DuckConfig? = nil do
+    sends : Array(SendConfig) = [] of SendConfig, duck : DuckConfig? = nil, clip_priority : Int32 = 0 do
     def to_json_any : JSON::Any
       data = {
         "name"    => JSON::Any.new(name),
@@ -285,6 +285,7 @@ module Garnet::Audio
         "gain"    => JSON::Any.new(gain.to_f64),
         "effects" => JSON::Any.new(effects.map(&.to_json_any)),
       }
+      data["clip_priority"] = JSON::Any.new(clip_priority.to_i64) unless clip_priority.zero?
       duck.try { |config| data["duck"] = config.to_json_any }
       data["sends"] = JSON::Any.new(sends.map(&.to_json_any)) unless sends.empty?
       JSON::Any.new(data)
@@ -297,7 +298,8 @@ module Garnet::Audio
       gain = (obj["gain"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
       effects = (obj["effects"]?.try(&.as_a?) || [] of JSON::Any).map { |item| EffectConfig.from_json_any(item) }
       sends = (obj["sends"]?.try(&.as_a?) || [] of JSON::Any).map { |item| SendConfig.from_json_any(item) }
-      new(name, parent, gain, effects, sends, obj["duck"]?.try { |config| DuckConfig.from_json_any(config) })
+      priority = MixerConfig.clip_setting(obj, "clip_priority") || 0
+      new(name, parent, gain, effects, sends, obj["duck"]?.try { |config| DuckConfig.from_json_any(config) }, priority)
     end
   end
 
@@ -392,13 +394,25 @@ module Garnet::Audio
     getter snapshots : Hash(String, MixerSnapshot)
     getter parameters : Hash(String, MixParameter)
     getter acoustics : AcousticMap?
+    getter max_real_clips : Int32?
+
+    # :nodoc:
+    def self.clip_setting(obj, key) : Int32?
+      raw = obj[key]? || return
+      number = raw.as_i64?
+      raise ArgumentError.new("Expected a 32-bit integer for #{key}") unless number && (Int32::MIN..Int32::MAX).includes?(number)
+      number.to_i
+    end
 
     def initialize(@master_gain : Float32 = 1.0_f32,
                    @master_effects : Array(EffectConfig) = [] of EffectConfig,
                    @buses : Array(BusConfig) = [] of BusConfig,
                    @snapshots : Hash(String, MixerSnapshot) = {} of String => MixerSnapshot,
                    @parameters : Hash(String, MixParameter) = {} of String => MixParameter,
-                   @acoustics : AcousticMap? = nil)
+                   @acoustics : AcousticMap? = nil, @max_real_clips : Int32? = nil)
+      if (limit = @max_real_clips) && limit < 1
+        raise ArgumentError.new("Real clip limit must be positive")
+      end
       @acoustics.try(&.validate(@snapshots, @buses))
       check_parameters
       @snapshots.each_value { |snapshot| validate_controls(snapshot) }
@@ -413,13 +427,14 @@ module Garnet::Audio
     # Builds the buses, DSP effect racks, and aux sends on *mixer*, returning `{name => Bus}`.
     def apply_to(mixer : Mixer) : Hash(String, Bus)
       map = {"master" => mixer.master}
+      @max_real_clips.try { |value| mixer.max_real_clips = value }
       mixer.gain(mixer.master, @master_gain)
       mixer.clear_effects(mixer.master)
       @master_effects.each { |cfg| mixer.add_effect(mixer.master, cfg.instantiate) }
 
       @buses.each do |cfg|
         parent = map[cfg.parent]? || raise ArgumentError.new("Bus #{cfg.name} references unknown parent #{cfg.parent}")
-        bus = mixer.bus(parent, cfg.gain)
+        bus = mixer.bus(parent, cfg.gain, clip_priority: cfg.clip_priority)
         cfg.effects.each { |effect| mixer.add_effect(bus, effect.instantiate) }
         map[cfg.name] = bus
       end
@@ -449,6 +464,7 @@ module Garnet::Audio
         "buses"          => JSON::Any.new(@buses.map(&.to_json_any)),
         "snapshots"      => JSON::Any.new(snaps),
       })
+      @max_real_clips.try { |limit| result.as_h["max_real_clips"] = JSON::Any.new(limit.to_i64) }
       @acoustics.try { |map| result.as_h["acoustics"] = map.to_json_any }
       result.as_h["parameters"] = JSON::Any.new(@parameters.transform_values(&.to_json_any)) unless @parameters.empty?
       result
@@ -472,7 +488,8 @@ module Garnet::Audio
       end
       parameters = {} of String => MixParameter
       obj["parameters"]?.try &.as_h.each { |name, raw| parameters[name] = MixParameter.from_json_any(raw) }
-      new(master_gain, master_fx, buses, snapshots, parameters, obj["acoustics"]?.try { |node| AcousticMap.from_json_any(node) })
+      limit = clip_setting(obj, "max_real_clips")
+      new(master_gain, master_fx, buses, snapshots, parameters, obj["acoustics"]?.try { |node| AcousticMap.from_json_any(node) }, limit)
     end
 
     def self.load(source : Content::Source) : self
