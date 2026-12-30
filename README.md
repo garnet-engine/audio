@@ -397,7 +397,9 @@ source.queue("Chorus", "bar")
 
 Measure the recordings during loading. Each playlist supports up to 64
 uniquely named sections. The source opens a decoder per distinct sound
-before playback and uses one voice. Pass `start:` to begin at a zero-based
+before playback, plus a second cursor for each sound with an outgoing
+fade so it can overlap itself. The playlist uses one mixer voice.
+Pass `start:` to begin at a zero-based
 section index. Setting `loop` on the playlist wraps the last section to
 the first. An explicit jump takes precedence over the normal order.
 
@@ -405,9 +407,20 @@ Call `queue` on the mixer owner thread with `beat`, `bar` or `end` (default).
 The next beat or bar is relative to the current section's entry, using
 its tempo. The end of the section is the latest possible jump. Another
 request replaces the pending jump. Use `cancel_jump` to restore normal order.
-The source exposes `current`, `queued`, `position` and `remaining`. The two
-frame counts use the mixer rate. Transitions are cuts, so choose clean
-edit points. Seek costs depend on the codec. The mixer closes the source
+Set `fade_beats` on the outgoing section to overlap recordings. Zero
+(the default) cuts directly. Choose `curve` of `equal_power` (default)
+or `linear`. A one-beat fade at 120 BPM overlaps half a second. During
+automatic playback and `end` jumps that overlap ends at the outgoing
+section's last frame. A beat or bar jump starts the overlap on the grid,
+shortening it to the audio left. If the grid falls at or past the end,
+the jump cuts at the end. A running fade finishes before another can
+start. Short clips limit the overlap to keep each section moving forward.
+
+`current` changes at the beginning of the overlap. `remaining` counts
+frames to the next handoff or end. During a fade, `outgoing` identifies
+the prior section, and `fade_frames` and `fade_remaining` report the
+actual duration and remaining overlap at the mixer rate.
+Seek costs depend on the codec. The mixer closes the source
 on completion or stop. Close it yourself if you never submit it.
 
 ### Drive an authored mixer from the game
