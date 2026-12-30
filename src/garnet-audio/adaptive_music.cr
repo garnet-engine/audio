@@ -87,6 +87,12 @@ module Garnet::Audio
       end
     end
 
+    # Only loop grids need the exact decoded length before playback.
+    def loop_sounds : Array(String)
+      anchors = @transitions.compact_map(&.anchor).to_set
+      @stems.select { |stem| anchors.includes?(stem.name) }.map(&.sound).uniq!
+    end
+
     # A destination override wins over a source override at equal specificity.
     def transition(from : String, to : String) : MusicTransition
       [{from, to}, {"*", to}, {from, "*"}, {"*", "*"}].each do |pair|
@@ -168,6 +174,39 @@ module Garnet::Audio
     end
   end
 
+  # File-backed stem. Only loop anchors need a measurement pass. Run that
+  # pass off the mixer thread, retaining just the frame count at its rate.
+  struct MusicStream
+    getter path : String
+    getter frames : Int64?
+    getter sample_rate : Int32?
+
+    def initialize(@path : String)
+    end
+
+    private def initialize(@path : String, @frames : Int64, @sample_rate : Int32)
+    end
+
+    def self.measure(path : String, sample_rate : Int32 = SAMPLE_RATE) : self
+      measure(path, sample_rate) { }
+    end
+
+    def self.measure(path : String, sample_rate : Int32 = SAMPLE_RATE, &) : self
+      Audio.check_rate(sample_rate)
+      File.open(path, "rb") do |io|
+        decoder = Kino::Audio::Decoder.new(io, sample_rate: sample_rate, channels: 2)
+        block = Slice(Float32).new(8192)
+        while decoder.read(block) > 0
+          yield decoder.current_frame
+        end
+        raise Error.new("Empty music stream: #{path}") if decoder.current_frame == 0
+        new(path, decoder.current_frame, sample_rate)
+      end
+    rescue ex : Kino::Audio::Error | IO::Error
+      raise Error.new("Could not measure music stream: #{path} (#{ex.message})")
+    end
+  end
+
   # Plays all stems of an `AdaptiveMusic` track sample-accurately in lockstep
   # and schedules crossfades and one-shot accents on the same sample clock.
   class AdaptiveMusicPlayer
@@ -187,9 +226,20 @@ module Garnet::Audio
     @mixer : Mixer
     @bus : Bus
 
-    def initialize(@music : AdaptiveMusic, @sounds : Hash(String, Sound), @mixer : Mixer, bus : Bus? = nil)
+    def initialize(@music : AdaptiveMusic, @sounds : Hash(String, Sound), @mixer : Mixer, bus : Bus? = nil,
+                   *, streams : Hash(String, MusicStream) = {} of String => MusicStream)
+      @streams = streams.dup
+      @music.loop_sounds.each do |name|
+        if (stream = @streams[name]?) && stream.sample_rate != @mixer.sample_rate
+          raise ArgumentError.new("Measure loop anchor #{name} at #{@mixer.sample_rate} Hz before playback")
+        end
+      end
       @bus = bus || @mixer.master
       @current_state = @music.initial_state
+    end
+
+    def streamed_stems : Array(String)
+      @music.stems.select { |stem| @streams.has_key?(stem.sound) }.map(&.name)
     end
 
     # Starts every stem simultaneously at *at* (defaults to the current sample clock).
@@ -198,15 +248,22 @@ module Garnet::Audio
       @start_frame = at
       state = @music.states[@current_state]
       @music.stems.each do |stem|
-        sound = @sounds[stem.sound]? || raise ArgumentError.new("Music stem sound #{stem.sound} is not loaded")
         target_gain = ((state.stem_gains[stem.name]? || 0_f32) * stem.gain).clamp(0_f32, 1_f32)
-        voice = @mixer.play(sound, bus: @bus, gain: target_gain, at: at, loop_frames: {0, sound.frames})
-        @voices[stem.name] = voice
+        @voices[stem.name] = start_stem(stem, target_gain, at)
       end
       @playing = true
     rescue ex
       stop
       raise ex
+    end
+
+    private def start_stem(stem, gain, at)
+      if stream = @streams[stem.sound]?
+        @mixer.play_stream(stream.path, bus: @bus, gain: gain, at: at, loop: true)
+      else
+        sound = @sounds[stem.sound]? || raise ArgumentError.new("Music stem sound #{stem.sound} is not loaded")
+        @mixer.play(sound, bus: @bus, gain: gain, at: at, loop_frames: {0, sound.frames})
+      end
     end
 
     def stop : Nil
@@ -312,6 +369,9 @@ module Garnet::Audio
       when "beat"     then beat * rule.count
       when "loop"
         stem = @music.stems.find! { |item| item.name == rule.anchor }
+        if frames = @streams[stem.sound]?.try(&.frames)
+          return frames.to_f64 * rule.count
+        end
         clip = @sounds[stem.sound]
         clip.frames.to_f64 * @mixer.sample_rate / clip.sample_rate * rule.count
       else beat * @music.beats_per_bar * rule.count

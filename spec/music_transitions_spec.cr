@@ -169,3 +169,98 @@ module MusicTransitionsSpec
     end
   end
 end
+
+module MusicTransitionsSpec
+  def self.with_stem(&)
+    path = File.tempname("music-stem", ".wav")
+    recording = A::Recording.new(24000, 1)
+    recording.append(Slice(Float32).new(2501) { |i| (i % 100) / 400_f32 })
+    recording.write_wav(path)
+    yield path
+  ensure
+    File.delete?(path) if path
+  end
+
+  describe A::AdaptiveMusicPlayer do
+    it "matches preloaded PCM across a delayed start, resampled loop, pickup and fade" do
+      with_stem do |path|
+        rule = Rule.new("quiet", "loud", "loop", anchor: "pad", fade_beats: 0.1,
+          accent: "hit.wav", lead_beats: 0.05)
+        music = song(rule, extra: A::MusicStem.new("rhythm", "hit.wav"))
+        music.loop_sounds.should eq(["pad.wav"])
+        measured = [] of Int64
+        stem = A::MusicStream.measure(path) { |frame| measured << frame }
+        measured.should eq([4096, 5002])
+        disk = A::Mixer.new
+        ram = A::Mixer.new
+        hit = clip(0.125_f32, 37)
+        stream = A::AdaptiveMusicPlayer.new(music, {"hit.wav" => hit}, disk, streams: {"pad.wav" => stem})
+        stream.streamed_stems.should eq(["pad"])
+        sound = File.open(path) { |io| A::Sound.decode(io) }
+        loaded = A::AdaptiveMusicPlayer.new(music, {"hit.wav" => hit, "pad.wav" => sound}, ram)
+        [stream, loaded].each do |player|
+          player.start(23_u64)
+          player.transition_to("loud").should eq({5025_u64, 2400_u64})
+          player.accent_frame.should eq(3825_u64)
+        end
+        expected = render(ram, 11100)
+        expected[15000].should be > 0_f32
+        offset = 0
+        [32, 4137, 888, 6043].each do |frames|
+          render(disk, frames).should eq(expected[offset, frames * 2])
+          offset += frames * 2
+        end
+        stream.stop
+        disk.voice_count.should eq(0)
+      end
+    end
+
+    it "keeps independent voices for stems sharing the same recording" do
+      with_stem do |path|
+        music = song(Rule.new("*", "*", "now", fade_beats: 0.0),
+          extra: A::MusicStem.new("second", "pad.wav"))
+        music.states["quiet"].stem_gains["second"] = 1_f32
+        mixer = A::Mixer.new
+        player = A::AdaptiveMusicPlayer.new(music, {} of String => A::Sound, mixer,
+          streams: {"pad.wav" => A::MusicStream.new(path)})
+        player.start
+        player.voices.values.uniq!.size.should eq(2)
+        reference = A::Mixer.new
+        reference.play_stream(path, loop: true)
+        render(mixer, 4801).should eq(render(reference, 4801))
+        player.transition_to("loud")
+        render(mixer, 5231).should eq(render(reference, 5231))
+      ensure
+        player.try(&.stop)
+        reference.try(&.close)
+      end
+    end
+
+    it "requires an anchor measured at the playback rate and propagates cancellation" do
+      with_stem do |path|
+        music = song(Rule.new("*", "*", "loop", anchor: "pad"))
+        mixer = A::Mixer.new
+        [A::MusicStream.new(path), A::MusicStream.measure(path, 24000)].each do |stem|
+          expect_raises(ArgumentError, /Measure loop anchor/) do
+            A::AdaptiveMusicPlayer.new(music, {} of String => A::Sound, mixer, streams: {"pad.wav" => stem})
+          end
+        end
+        expect_raises(Exception, "cancel") { A::MusicStream.measure(path) { raise "cancel" } }
+        mixer.voice_count.should eq(0)
+      end
+    end
+
+    it "releases earlier streams if a later stem fails to open" do
+      with_stem do |path|
+        mixer = A::Mixer.new
+        music = song(Rule.new("*", "*"), extra: A::MusicStem.new("bass", "bass.wav"))
+        streams = {"pad.wav" => A::MusicStream.new(path), "bass.wav" => A::MusicStream.new(path + ".missing")}
+        player = A::AdaptiveMusicPlayer.new(music, {} of String => A::Sound, mixer, streams: streams)
+        expect_raises(A::Error, /Could not open audio stream/) { player.start }
+        player.playing?.should be_false
+        player.voices.should be_empty
+        mixer.voice_count.should eq(0)
+      end
+    end
+  end
+end
