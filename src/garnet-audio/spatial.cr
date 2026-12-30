@@ -142,12 +142,25 @@ module Garnet::Audio
     def initialize(@mixer)
     end
 
-    # Copies *listeners*. Reuses the previous storage, so a steady listener
-    # count doesn't allocate.
+    @zones : ZonePlayback?
+    @zone_buses : Hash(String, Bus)?
+
+    # Supply the routes returned by config.apply_to(mixer) once. Future
+    # listener changes update the environment on the mixer's owner thread.
+    def bind_acoustics(config : MixerConfig, buses : Hash(String, Bus)) : Nil
+      @zones = ZonePlayback.new(config)
+      @zone_buses = buses
+    end
+
+    # Reuse listener storage. Only changed zone weights need a new mix.
     def listeners=(listeners : Enumerable(Listener)) : Nil
-      return if listeners.is_a?(Reference) && listeners.same?(@listeners)
-      @listeners.clear
-      listeners.each { |listener| @listeners << listener }
+      unless listeners.is_a?(Reference) && listeners.same?(@listeners)
+        @listeners.clear
+        listeners.each { |listener| @listeners << listener }
+      end
+      if buses = @zone_buses
+        @zones.try &.update(@listeners) { |snapshot, tween| @mixer.apply_snapshot(snapshot, buses, tween) }
+      end
     end
 
     # Returns whether *voice* is still available for placement.
