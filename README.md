@@ -870,6 +870,33 @@ playback. Only the root Output controls the voice lifetime. To inspect
 events use `PatchSource#trigger_state` with keys such as `intro.finished`
 or `instrument.bed.looped` for a clip inside a subpatch.
 
+#### Hold and release a note
+
+Use an `adsr` node to control one input of a Multiply node and connect an
+oscillator or loop to the other. The original `envelope` remains a one-shot.
+Wire Trigger nodes named `press` and `lift` to `trigger` and `note_off`.
+An unwired attack starts on play. The sustain lasts until a note off or
+the voice ends. Use duration 0 for an indefinite hold.
+
+```crystal
+cue = output.play_patch(patch)
+output.patch_trigger(cue, "press", at_frame: 0_i64)
+output.patch_trigger(cue, "lift", at_frame: 48000_i64)
+```
+
+Attack, decay and release are in seconds (0–10). The sustain level is
+0–1. Each stage reads its time and curve when it starts. Decay also reads
+the sustain level. The `attack_curve`, `decay_curve` and `release_curve`
+exponents range from 0.1 to 8. A value of 1 is linear. Larger values
+delay the change, smaller values front-load it.
+
+The `peak`, `sustained` and `finished` triggers fire on entry to decay,
+sustain and silence, respectively. Zero-length stages can coincide.
+Connect `finished` to Output's `finish` to end a single-note cue after
+the fade. Leave it open for a reusable voice. Releasing early starts
+the fade at the current level. A new press attacks from the current
+level and cancels an outstanding completion. Note off wins a tie.
+
 #### Reuse a patch as a node
 
 A graph can embed a saved sound patch once and use it multiple times.
