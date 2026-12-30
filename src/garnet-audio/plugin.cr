@@ -199,6 +199,28 @@ module Garnet::Audio
       send(&.patch_trigger(cue, name, at_frame))
     end
 
+    # Start the stems as one cue. Copy the editable state and source tables
+    # before the mixer thread can observe them. Playlist sections are separate.
+    def play_music(music : AdaptiveMusic, sounds : Hash(String, Sound) = {} of String => Sound, *,
+                   streams : Hash(String, MusicStream) = {} of String => MusicStream,
+                   state : String = music.initial_state) : Cue
+      states = music.states.transform_values { |item| item.copy_with(stem_gains: item.stem_gains.dup) }
+      song = AdaptiveMusic.new(music.bpm, music.beats_per_bar, music.bus, music.stems.dup, states, state, music.transitions.dup)
+      names = song.stems.map(&.sound).to_set
+      song.transitions.each { |rule| rule.accent.try { |name| names << name } }
+      clips = sounds.select { |name, _| names.includes?(name) }
+      files = streams.select { |name, _| names.includes?(name) }
+      cue = next_cue
+      send(&.music_cue(cue, song, clips, files))
+      cue
+    end
+
+    # Schedule a state change against the audible state on the mixer clock.
+    def transition_music(cue : Cue, state : String, *, quantize_bars : Int32? = nil,
+                         crossfade_beats : Float64? = nil, accent_stream : MusicStream? = nil) : Nil
+      send(&.transition_music(cue, state, quantize_bars, crossfade_beats, accent_stream))
+    end
+
     # Starts the group's saved timing as one cue. Detach the group and
     # its sound lookup before handing them to the mixer owner.
     def play_pattern(bank : SfxBank, sounds : Hash(String, Sound), group_name : String,
@@ -402,6 +424,8 @@ module Garnet::Audio
     @voices = {} of UInt64 => Voice
     @cues = {} of Voice => Cue
     @patches = {} of Cue => PatchSource
+    @songs = {} of Cue => AdaptiveMusicPlayer
+    @music_owners = {} of Voice => Cue
     @active_patterns = {} of Cue => BankPlayback
     @placements = {} of UInt64 => Placement
     @finished = [] of CueFinished | OutputError
@@ -504,6 +528,47 @@ module Garnet::Audio
     end
 
     # :nodoc:
+    def music_cue(cue, song, clips, files) : Nil
+      channel = song.bus == "sfx" ? Channel::Effects : Channel.parse?(song.bus)
+      route = @routes[song.bus]? || (channel ? bus(channel) : @mixer.master)
+      player = AdaptiveMusicPlayer.new(song, clips, @mixer, route, streams: files)
+      player.start
+      player.voices.each_value { |voice| @music_owners[voice] = cue }
+      @songs[cue] = player
+    rescue ex
+      @finished << CueFinished.new(cue, :failed, ex.message || ex.class.name)
+    end
+
+    # :nodoc:
+    def transition_music(cue, state, bars, beats, stream) : Nil
+      player = @songs[cue]? || return
+      prior = player.accent_voice if player.pending?
+      prior = nil if prior && !@mixer.active?(prior)
+      player.transition_to(state, quantize_bars: bars, crossfade_beats: beats, accent_stream: stream)
+      @music_owners.delete(prior) if prior
+      if voice = player.accent_voice
+        @music_owners[voice] = cue
+      end
+    end
+
+    private def stop_music(cue)
+      @songs.delete(cue).try(&.stop)
+      @music_owners.reject! { |_, owner| owner == cue }
+    end
+
+    # A stem should never end on its own. A failed one-shot, on the other
+    # hand, leaves the looping transport usable.
+    private def music_completion(cue, completion, into)
+      player = @songs[cue]? || return
+      if player.voices.has_value?(completion.voice)
+        stop_music(cue)
+        into << CueFinished.new(cue, :failed, completion.error || "Music stem ended unexpectedly")
+      elsif error = completion.error
+        into << OutputError.new("Music cue #{cue.id} accent failed: #{error}")
+      end
+    end
+
+    # :nodoc:
     def pattern_cue(cue, bank, clips, group, parameters, intensity, streams) : Nil
       @active_patterns[cue] = bank_player(bank, clips, streams: streams).start_pattern(group, parameters: parameters, intensity: intensity)
     rescue ex
@@ -534,7 +599,10 @@ module Garnet::Audio
     end
 
     private def stop_cue(cue)
-      if run = @active_patterns.delete(cue)
+      if @songs.has_key?(cue)
+        stop_music(cue)
+        @finished << CueFinished.new(cue, :stopped)
+      elsif run = @active_patterns.delete(cue)
         finish_pattern(cue, run)
       elsif active = voice(cue)
         @mixer.stop(active)
@@ -594,7 +662,9 @@ module Garnet::Audio
       into.concat(@finished)
       @finished.clear
       @mixer.drain_events do |completion|
-        if cue = @cues.delete(completion.voice)
+        if owner = @music_owners.delete(completion.voice)
+          music_completion(owner, completion, into)
+        elsif cue = @cues.delete(completion.voice)
           @patches.delete(cue)
           @voices.delete(cue.id)
           @placements.delete(cue.id)
@@ -610,6 +680,8 @@ module Garnet::Audio
     # :nodoc:
     def close : Nil
       @patches.clear
+      @songs.clear
+      @music_owners.clear
       @active_patterns.clear
       @mixer.close
     end
