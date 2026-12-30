@@ -34,3 +34,64 @@ describe "Garnet::Audio vectors and numbers" do
     Garnet::Audio::SpatialCue.new(sound, Garnet::Math::Vec3.zero, delay: 250.milliseconds).delay.should eq(0.25)
   end
 end
+
+private alias A = Garnet::Audio
+
+describe A::Falloff do
+  it "keeps squared attenuation by default and normalizes the curve outside the inner radius" do
+    A::Falloff.new.gain(0.5).should eq(0.25)
+    curve = A::MixCurve.new(0.0, 1.0)
+    profile = A::Falloff.new(0.5, curve)
+    profile.gain(0.0).should eq(1)
+    profile.gain(0.5).should eq(1)
+    profile.gain(0.625).should eq(0.84375)
+    profile.gain(0.75).should eq(0.5)
+    profile.gain(1.0).should eq(0)
+    profile.gain(2.0).should eq(0)
+    blended = A::Falloff.new(0.5, A::MixCurve.new(0.0, 1.0, 0.5))
+    blended.gain(0.75).should eq(0.375)
+    {A::Falloff.new, profile, blended}.each do |value|
+      A::Falloff.from_json(value.to_json_any.to_json).should eq(value)
+    end
+  end
+
+  it "rejects malformed profiles before placement" do
+    [-0.1, 1.0, Float64::NAN, Float64::INFINITY].each do |inner|
+      expect_raises(ArgumentError) { A::Falloff.new(inner) }
+    end
+    base = A::Falloff.new.to_json_any
+    {"version" => "2", "format" => "false", "inner" => %("1"), "curve" => %({"early":1.2,"late":0})}.each do |key, value|
+      invalid = base.as_h.dup
+      invalid[key] = JSON.parse(value)
+      expect_raises(ArgumentError) { A::Falloff.from_json(invalid.to_json) }
+    end
+  end
+
+  it "weights pan by each listener's curved gain and uses the loudest level" do
+    axis = A::Position.new(1, 0, 0)
+    listeners = [A::Listener.new(A::Position.new(-2, 0, 0), axis), A::Listener.new(A::Position.new(6, 0, 0), axis)]
+    level, pan = A.mix_at(listeners, A::Position.new(0, 0, 0), 8, A::Falloff.new(0.5))
+    level.should eq(1)
+    pan.should be_close(0.88 * 0.75 / 1.25, 0.00001)
+  end
+
+  it "applies profiles to single, moving and batched sounds" do
+    mixer = A::Mixer.new
+    spatial = A::SpatialMixer.new(mixer)
+    spatial.listeners = [A::Listener.new(A::Position.new(0, 0, 0), A::Position.new(1, 0, 0))]
+    sound = A::Sound.new(Slice(Float32).new(4, 1_f32))
+    profile = A::Falloff.new(0.5)
+    point = A::Position.new(0, 6, 0)
+    samples = Slice(Float32).new(2)
+    voice = spatial.play(sound, position: point, range: 8, falloff: profile).not_nil!
+    mixer.render(samples)
+    samples[0].should eq(0.25)
+    spatial.place(voice, position: point, range: 12, falloff: profile)
+    mixer.render(samples)
+    samples[0].should eq(1)
+    spatial.play([A::SpatialCue.new(sound, point, 8, falloff: profile)])
+    mixer.render(samples)
+    samples[0].should eq(0.25)
+    mixer.close
+  end
+end
