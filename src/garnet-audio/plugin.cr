@@ -87,6 +87,7 @@ module Garnet::Audio
 
     # :nodoc:
     @mix : MixerConfig?
+    @zones : ZonePlayback?
 
     def initialize(@sample_rate : Int32 = SAMPLE_RATE, *, mixer_config : MixerConfig? = nil)
       if config = mixer_config
@@ -94,6 +95,7 @@ module Garnet::Audio
         @mix = copy = MixerConfig.from_json(config.to_json_any.clone)
         probe = Mixer.new(@sample_rate)
         copy.apply_to(probe)
+        @zones = ZonePlayback.new(copy) if copy.acoustics
       end
     ensure
       probe.try(&.close)
@@ -158,10 +160,11 @@ module Garnet::Audio
     # listeners (split screen) mix by the loudest level. Without listeners,
     # placed cues are inaudible.
     #
-    # Queues one command per listener; it doesn't allocate.
+    # Configured acoustics also update when the listener mix changes.
     def listeners=(listeners : Enumerable(Listener)) : Nil
       @pending << Op::Listeners.new(listeners.size)
       listeners.each { |listener| @pending << Op::ListenerAt.new(listener) }
+      @zones.try &.update(listeners) { |snapshot, tween| apply_snapshot(snapshot, tween) }
     end
 
     # Streams the file at *path* on *channel* (music by default). See `Mixer#play_stream`.

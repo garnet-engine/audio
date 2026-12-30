@@ -3,6 +3,7 @@ require "./dsp"
 require "./dsp_advanced"
 require "./snapshot_controls"
 require "./mix_automation"
+require "./acoustic_zones"
 
 module Garnet::Audio
   # Serializable DSP effect insert entry in `.mixer.json`.
@@ -390,12 +391,15 @@ module Garnet::Audio
     getter buses : Array(BusConfig)
     getter snapshots : Hash(String, MixerSnapshot)
     getter parameters : Hash(String, MixParameter)
+    getter acoustics : AcousticMap?
 
     def initialize(@master_gain : Float32 = 1.0_f32,
                    @master_effects : Array(EffectConfig) = [] of EffectConfig,
                    @buses : Array(BusConfig) = [] of BusConfig,
                    @snapshots : Hash(String, MixerSnapshot) = {} of String => MixerSnapshot,
-                   @parameters : Hash(String, MixParameter) = {} of String => MixParameter)
+                   @parameters : Hash(String, MixParameter) = {} of String => MixParameter,
+                   @acoustics : AcousticMap? = nil)
+      @acoustics.try(&.validate(@snapshots, @buses))
       check_parameters
       @snapshots.each_value { |snapshot| validate_controls(snapshot) }
       raise ArgumentError.new("Master gain must be in 0..1") unless (0_f32..1_f32).includes?(@master_gain)
@@ -445,6 +449,7 @@ module Garnet::Audio
         "buses"          => JSON::Any.new(@buses.map(&.to_json_any)),
         "snapshots"      => JSON::Any.new(snaps),
       })
+      @acoustics.try { |map| result.as_h["acoustics"] = map.to_json_any }
       result.as_h["parameters"] = JSON::Any.new(@parameters.transform_values(&.to_json_any)) unless @parameters.empty?
       result
     end
@@ -467,7 +472,7 @@ module Garnet::Audio
       end
       parameters = {} of String => MixParameter
       obj["parameters"]?.try &.as_h.each { |name, raw| parameters[name] = MixParameter.from_json_any(raw) }
-      new(master_gain, master_fx, buses, snapshots, parameters)
+      new(master_gain, master_fx, buses, snapshots, parameters, obj["acoustics"]?.try { |node| AcousticMap.from_json_any(node) })
     end
 
     def self.load(source : Content::Source) : self

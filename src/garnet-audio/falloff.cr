@@ -28,6 +28,10 @@ module Garnet::Audio
       data
     end
 
+    def self.load(source : Content::Source) : self
+      from_json(source.open(&.gets_to_end))
+    end
+
     def self.from_json(source : String | JSON::Any) : self
       node = source.is_a?(String) ? JSON.parse(source) : source
       obj = node.as_h? || raise ArgumentError.new("Expected a falloff object")

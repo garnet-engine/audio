@@ -105,3 +105,5 @@ Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("music", [".music.json"], Garnet::Audio::AdaptiveMusic))
 Garnet::Content::Importer.register(
   Garnet::Content::Importer.loader("soundpatch", [".soundpatch.json"], Garnet::Audio::SoundPatch))
+Garnet::Content::Importer.register(
+  Garnet::Content::Importer.loader("falloff", [".falloff.json"], Garnet::Audio::Falloff))

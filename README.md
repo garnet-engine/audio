@@ -191,6 +191,50 @@ direct mixer, supply the profile on each placement. Save
 `profile.to_json_any.to_json` to a `.falloff.json` file and load it with
 `Garnet::Audio::Falloff.from_json(File.read(path))`.
 
+Distance profiles also load through the default `falloff` content importer.
+
+### Listener-driven acoustic zones
+
+An optional `acoustics` object in a mixer asset maps listener coordinates
+to named snapshots. For example, with snapshots named Outdoor, Hall and
+Pool, this room contains a smaller underwater region.
+
+```json
+{
+  "outside": "Outdoor",
+  "transition_ms": 100,
+  "zones": {
+    "Room": {"snapshot":"Hall","center":[0,0,0],"half_size":[10,4,8],"fade":2},
+    "Water": {"snapshot":"Pool","center":[0,-1,0],"radius":3,"fade":1,"priority":1}
+  }
+}
+```
+
+Use world units. A zone has either a positive radius or three positive
+half sizes aligned to the world axes. Fade is measured inward from the
+boundary and must fit within the smallest dimension from center to face.
+Zero fade switches at the boundary. Transition time smooths changes on
+the mixer clock independently of distance. The default is 100 ms.
+
+Higher priorities take their share first. Overlapping zones of equal
+priority divide their combined weight proportionally, capped at one.
+Unused weight goes to the outside snapshot. Multiple listeners contribute
+equally to the shared mix. An empty listener list restores the outside mix.
+Use scoped snapshots to leave unrelated game automation alone. A control
+missing from one endpoint uses its authored mixer value there.
+
+With an authored mixer on `Audio::Plugin` or `Output`, updates to
+`output.listeners` drive the mix, including listener transforms sent by
+the audio scene plugin. For direct playback, bind the already created
+routes before assigning listeners.
+
+```crystal
+routes = config.apply_to(mixer)
+spatial = Garnet::Audio::SpatialMixer.new(mixer)
+spatial.bind_acoustics(config, routes) if config.acoustics
+spatial.listeners = {listener}
+```
+
 ### Spatial cues on `Output`
 
 ```crystal
