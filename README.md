@@ -194,6 +194,21 @@ so several mixer blocks can contribute to a single game frame.
   `ambience_peak` show the higher stereo peak in each latest bus meter
   (1.0 is full scale). Frames with no new audio omit peaks and load.
 
+#### Voice attribution
+
+In profiling builds, `Audio::Plugin` also records individual mixer voices
+in `Session#audio_voices`. Inspect the mixer ID and voice serial together.
+A scheduled or playing voice includes its bus index, source kind and current
+voice gain and pan before bus processing. A completed cue carries its voice
+identity even if it finished within a single frame. Rejected cues have no
+voice. A voice created directly on the mixer may have no cue.
+
+For custom integrations, call `output.profile_emitter(cue, entity)` when
+issuing the cue under `{% if flag?(:garnet_profile) %}`. The World thread
+keeps the original entity handle and label until completion. Pass
+`transient: true` to override the owner for one frame. The audio worker
+shares only numeric readings with the World thread.
+
 ### Distance profiles
 
 Pass a `Falloff` to `Output#play_at`, `SpatialMixer#play`, `SpatialMixer#place`
