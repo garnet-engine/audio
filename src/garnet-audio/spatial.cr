@@ -1,3 +1,4 @@
+require "./falloff"
 require "garnet-math/vec"
 
 module Garnet::Audio
@@ -51,12 +52,12 @@ module Garnet::Audio
     end
 
     # Returns `{gain, pan}` for a source heard by this listener.
-    def mix_at(source : Position | Garnet::Math::Vec3, range : Number) : Tuple(Float32, Float32)
+    def mix_at(source : Position | Garnet::Math::Vec3, range : Number, falloff : Falloff = Falloff.new) : Tuple(Float32, Float32)
       source, range = Position.from(source), range.to_f64
       raise ArgumentError.new("Expected a finite source and positive range") unless source.finite? && range.finite? && range > 0
       dx, dy, dz = source.x - position.x, source.y - position.y, source.z - position.z
       distance = ::Math.hypot(::Math.hypot(dx, dy), dz)
-      gain = (1 - distance / range).clamp(0.0, 1.0)**2
+      gain = falloff.gain(distance / range)
       return {0_f32, 0_f32} if gain.zero?
       pan = 0.88 * (dx*right.x + dy*right.y + dz*right.z) / {1.0, distance}.max
       {gain.to_f32, pan.to_f32.clamp(-1_f32, 1_f32)}
@@ -64,11 +65,11 @@ module Garnet::Audio
   end
 
   # A one-shot for `SpatialMixer#play(cues)`. *delay* is in seconds.
-  record SpatialCue, sound : Sound, position : Position, range : Float64 = 18.0, delay : Float64 = 0.0 do
+  record SpatialCue, sound : Sound, position : Position, range : Float64 = 18.0, delay : Float64 = 0.0, falloff : Falloff = Falloff.new do
     # Creates a cue from an engine vector, any numeric range and a `Time::Span` or seconds delay.
-    def self.new(sound : Sound, position : Garnet::Math::Vec3 | Position, range : Number = 18.0, delay : Time::Span | Number = 0.0) : self
+    def self.new(sound : Sound, position : Garnet::Math::Vec3 | Position, range : Number = 18.0, delay : Time::Span | Number = 0.0, falloff : Falloff = Falloff.new) : self
       seconds = delay.is_a?(Time::Span) ? delay.total_seconds : delay.to_f64
-      new(sound, Position.from(position), range.to_f64, seconds)
+      new(sound, Position.from(position), range.to_f64, seconds, falloff)
     end
   end
 
@@ -76,11 +77,11 @@ module Garnet::Audio
   # the strongest listener's level, and stereo direction averaged by
   # audibility. Without listeners, returns `{0, 0}`. Pure math, so the World
   # thread can predict what the mixer thread will place.
-  def self.mix_at(listeners : Enumerable(Listener), position : Position | Garnet::Math::Vec3, range : Number) : Tuple(Float32, Float32)
+  def self.mix_at(listeners : Enumerable(Listener), position : Position | Garnet::Math::Vec3, range : Number, falloff : Falloff = Falloff.new) : Tuple(Float32, Float32)
     position, range = Position.from(position), range.to_f64
     loudest = total = side = 0_f32
     listeners.each do |listener|
-      gain, pan = listener.mix_at(position, range)
+      gain, pan = listener.mix_at(position, range, falloff)
       loudest = {gain, loudest}.max
       total += gain
       side += gain * pan
@@ -155,8 +156,8 @@ module Garnet::Audio
     end
 
     # Uses the strongest listener level and averages stereo direction by audibility.
-    def mix_at(position : Position | Garnet::Math::Vec3, range : Number) : Tuple(Float32, Float32)
-      Audio.mix_at(@listeners, position, range)
+    def mix_at(position : Position | Garnet::Math::Vec3, range : Number, falloff : Falloff = Falloff.new) : Tuple(Float32, Float32)
+      Audio.mix_at(@listeners, position, range, falloff)
     end
 
     # Updates an active voice after moving its source or changing listeners.
@@ -166,9 +167,9 @@ module Garnet::Audio
               velocity : PositionLike? = nil,
               listener_velocity : PositionLike? = nil,
               doppler : Number = 0.0, base_pitch : Number = 1_f32,
-              occlusion : Number? = nil) : Nil
+              occlusion : Number? = nil, falloff : Falloff = Falloff.new) : Nil
       gain = gain.to_f32
-      attenuation, pan = mix_at(position, range)
+      attenuation, pan = mix_at(position, range, falloff)
       @mixer.gain(voice, gain * attenuation)
       @mixer.pan(voice, pan)
       if doppler.to_f64 > 0.0 && (velocity || listener_velocity) && (listener = @listeners.first?)
@@ -189,9 +190,9 @@ module Garnet::Audio
              gain : Number = 1_f32, pitch : Number = 1_f32, at : UInt64 = @mixer.sample_clock,
              velocity : PositionLike? = nil,
              listener_velocity : PositionLike? = nil,
-             doppler : Number = 0.0, occlusion : Number? = nil) : Voice?
+             doppler : Number = 0.0, occlusion : Number? = nil, falloff : Falloff = Falloff.new) : Voice?
       gain = gain.to_f32
-      attenuation, pan = mix_at(position, range)
+      attenuation, pan = mix_at(position, range, falloff)
       return if attenuation.zero? || !@mixer.voice_available?
       effective_pitch = pitch.to_f32
       if doppler.to_f64 > 0.0 && (velocity || listener_velocity) && (listener = @listeners.first?)
@@ -212,7 +213,7 @@ module Garnet::Audio
       gain = raw_gain.to_f32
       voices = cues.compact_map do |cue|
         raise ArgumentError.new("Expected a finite nonnegative cue delay") unless cue.delay.finite? && cue.delay >= 0
-        attenuation, pan = mix_at(cue.position, cue.range)
+        attenuation, pan = mix_at(cue.position, cue.range, cue.falloff)
         {cue, attenuation, pan} if attenuation > 0.007_f32
       end.to_a
       scale = {1_f32, voices.sum(0_f32) { |_, attenuation, _| attenuation } / 1.6_f32}.max

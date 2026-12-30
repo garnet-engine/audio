@@ -203,3 +203,21 @@ describe A::Plugin do
     world.try(&.close)
   end
 end
+
+describe "Audio::Output spatial profiles" do
+  it "keeps a loop's falloff across listener and source moves and accepts live overrides" do
+    headless = A::Headless.new
+    output = headless.output
+    output.listeners = {listener}
+    profile = A::Falloff.new(0.5, A::MixCurve.new(0.0, 1.0))
+    cue = output.play_at(tone, A::Position.new(6, 0, 0), range: 8, loop: true, falloff: profile)
+    headless.render(8)[1].should eq(0.25)
+    output.listeners = {listener(2.0)}
+    headless.render(8)[1].should eq(0.5)
+    output.place(cue, A::Position.new(8, 0, 0), range: 8)
+    headless.render(8)[1].should eq(0.25)
+    output.place(cue, A::Position.new(8, 0, 0), range: 8, falloff: A::Falloff.new)
+    headless.render(8)[1].should eq(0.03125)
+    headless.close
+  end
+end

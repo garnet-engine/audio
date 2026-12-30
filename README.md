@@ -167,6 +167,30 @@ end
 a `Cue` immediately. Cues play on `Channel` buses (master, music, effects,
 ambience, dialogue). `play` takes a `delay:` in seconds or as a `Time::Span`.
 
+### Distance profiles
+
+Pass a `Falloff` to `Output#play_at`, `SpatialMixer#play`, `SpatialMixer#place`
+or a `SpatialCue`. Use the same profile with `Audio.mix_at` for predictions.
+
+```crystal
+profile = Garnet::Audio::Falloff.new(0.25, Garnet::Audio::MixCurve.new(0.0, 1.0))
+wind = output.play_at(whistle, position, range: 20, falloff: profile, loop: true)
+output.place(wind, next_position, range: 20)
+```
+
+Here the source stays at full gain through 5 units, reaches half gain at
+12.5 and fades to silence at 20. The inner fraction is in [0, 1). Curve
+handles set Bézier control heights at one and two thirds of the way **in** from the outer
+edge toward the inner radius. Influence blends that curve with the usual
+squared falloff. Without a profile, attenuation starts immediately and uses
+the original squared curve.
+
+`Output` remembers the profile when a listener moves or a cue is repositioned.
+Pass `falloff: Garnet::Audio::Falloff.new` to restore the default. For a
+direct mixer, supply the profile on each placement. Save
+`profile.to_json_any.to_json` to a `.falloff.json` file and load it with
+`Garnet::Audio::Falloff.from_json(File.read(path))`.
+
 ### Spatial cues on `Output`
 
 ```crystal

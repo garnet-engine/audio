@@ -47,8 +47,8 @@ module Garnet::Audio
       record Play, cue : Cue, sound : Sound, channel : Channel, gain : Float32, pitch : Float32, pan : Float32,
         loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0
       record PlayAt, cue : Cue, sound : Sound, channel : Channel, position : Position, range : Float64,
-        gain : Float32, pitch : Float32, delay : Float64, voice_limit : Int32, looping : Bool
-      record Place, cue : Cue, position : Position, range : Float64, gain : Float32
+        gain : Float32, pitch : Float32, delay : Float64, voice_limit : Int32, looping : Bool, falloff : Falloff
+      record Place, cue : Cue, position : Position, range : Float64, gain : Float32, falloff : Falloff?
       record Listeners, count : Int32
       record ListenerAt, listener : Listener
       record Stream, cue : Cue, path : String, channel : Channel, gain : Float32, pan : Float32, looping : Bool, region : StreamRegion?
@@ -122,8 +122,8 @@ module Garnet::Audio
     # Plays *sound* at world-space *position*, placed relative to the
     # listeners set with `#listeners=`, and returns its cue.
     #
-    # Placement runs on the mixer thread with `SpatialMixer`'s squared
-    # falloff over *range* units: *gain* is scaled by the strongest
+    # Placement runs on the mixer thread with the selected *falloff*
+    # over *range* units (squared by default): *gain* is scaled by the strongest
     # listener's level and panned by their weighted direction. A cue that no
     # listener hears, that finds no free voice, or that would exceed
     # *voice_limit* voices playing at once, is skipped: it finishes at once
@@ -134,24 +134,24 @@ module Garnet::Audio
     # re-places it. Move the source itself with `#place`.
     def play_at(sound : Sound, position : Position | Garnet::Math::Vec3, channel : Channel = Channel::Effects, *,
                 range : Number = 18.0, gain raw_gain : Number = 1_f32, pitch raw_pitch : Number = 1_f32,
-                delay : Time::Span | Number = 0, voice_limit : Int32? = nil, loop : Bool = false) : Cue
+                delay : Time::Span | Number = 0, voice_limit : Int32? = nil, loop : Bool = false, falloff : Falloff = Falloff.new) : Cue
       gain, pitch, range, position = raw_gain.to_f32, raw_pitch.to_f32, range.to_f64, Position.from(position)
       check_gain(gain)
       check_pitch(pitch)
       check_place(position, range)
       raise ArgumentError.new("Audio voice limit must be positive") if voice_limit && voice_limit < 1
       cue = next_cue
-      @pending << Op::PlayAt.new(cue, sound, channel, position, range, gain, pitch, seconds(delay), voice_limit || Int32::MAX, loop)
+      @pending << Op::PlayAt.new(cue, sound, channel, position, range, gain, pitch, seconds(delay), voice_limit || Int32::MAX, loop, falloff)
       cue
     end
 
     # Moves a cue started with `#play_at` to *position*, with a new *range*
-    # and *gain*.
-    def place(cue : Cue, position : Position | Garnet::Math::Vec3, *, range : Number = 18.0, gain raw_gain : Number = 1_f32) : Nil
+    # and *gain*. Omit *falloff* to retain the current distance profile.
+    def place(cue : Cue, position : Position | Garnet::Math::Vec3, *, range : Number = 18.0, gain raw_gain : Number = 1_f32, falloff : Falloff? = nil) : Nil
       gain, range, position = raw_gain.to_f32, range.to_f64, Position.from(position)
       check_gain(gain)
       check_place(position, range)
-      @pending << Op::Place.new(cue, position, range, gain)
+      @pending << Op::Place.new(cue, position, range, gain, falloff)
     end
 
     # Replaces the listeners `#play_at` cues are placed for. Several
@@ -378,7 +378,7 @@ module Garnet::Audio
   # Only the thread that created it may use it. `Output#send` blocks
   # receive it; methods it doesn't define go to the `Mixer`.
   class Engine
-    private record Placement, position : Position, range : Float64, gain : Float32
+    private record Placement, position : Position, range : Float64, gain : Float32, falloff : Falloff
 
     # The mixer, owned by the mixer thread.
     getter mixer : Mixer
@@ -531,7 +531,7 @@ module Garnet::Audio
       in Output::Op::Play
         play_cue(command.cue, command.sound, command.channel, command.gain, command.pitch, command.pan, command.loop_frames, command.delay)
       in Output::Op::PlayAt     then play_at(command)
-      in Output::Op::Place      then place(command.cue, Placement.new(command.position, command.range, command.gain))
+      in Output::Op::Place      then place(command)
       in Output::Op::Listeners  then expect_listeners(command.count)
       in Output::Op::ListenerAt then add_listener(command.listener)
       in Output::Op::Stream
@@ -595,7 +595,7 @@ module Garnet::Audio
 
     private def play_at(command : Output::Op::PlayAt) : Nil
       cue = command.cue
-      level, pan = @spatial.mix_at(command.position, command.range)
+      level, pan = @spatial.mix_at(command.position, command.range, command.falloff)
       if (level.zero? && !command.looping) || @mixer.voice_count >= command.voice_limit || !@mixer.voice_available?
         @finished << CueFinished.new(cue, :skipped)
         return
@@ -605,17 +605,20 @@ module Garnet::Audio
         @mixer.play(command.sound, bus(command.channel), command.gain * level, command.pitch, pan,
           at: start(command.delay), loop_frames: loop_frames)
       end
-      @placements[cue.id] = Placement.new(command.position, command.range, command.gain) if @voices.has_key?(cue.id)
+      @placements[cue.id] = Placement.new(command.position, command.range, command.gain, command.falloff) if @voices.has_key?(cue.id)
     end
 
-    private def place(cue : Cue, placement : Placement) : Nil
+    private def place(command : Output::Op::Place) : Nil
+      cue = command.cue
       voice = voice(cue) || return
+      profile = command.falloff || @placements[cue.id]?.try(&.falloff) || Falloff.new
+      placement = Placement.new(command.position, command.range, command.gain, profile)
       @placements[cue.id] = placement
       apply_placement(voice, placement)
     end
 
     private def apply_placement(voice : Voice, placement : Placement) : Nil
-      level, pan = @spatial.mix_at(placement.position, placement.range)
+      level, pan = @spatial.mix_at(placement.position, placement.range, placement.falloff)
       @mixer.gain(voice, placement.gain * level)
       @mixer.pan(voice, pan)
     end
