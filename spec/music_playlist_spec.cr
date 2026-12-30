@@ -101,6 +101,127 @@ module PlaylistSpec
       end
     end
 
+    it "overlaps the outgoing tail in its own tempo with sample-identical split renders" do
+      files do |streams|
+        sections = parts
+        sections[0] = sections.first.copy_with(fade_beats: 0.25, curve: "linear")
+        list = A::MusicPlaylist.from_json_any(A::MusicPlaylist.new(sections).to_json_any)
+        list.sections.should eq(sections)
+        whole = A::Mixer.new
+        divided = A::Mixer.new
+        source = A::PlaylistSource.new(list, streams)
+        source.remaining.should eq(18000)
+        divided.play_source(source)
+        whole.play_source(A::PlaylistSource.new(list, streams))
+        expected = render(whole, 30001)
+        expected[36000].should be_close(0.25, 0.001)
+        expected[42000].should be_close(-0.125, 0.001)
+        expected[48000].should be_close(-0.5, 0.001)
+        whole.drain_events.first.sample_frame.should eq(30000)
+        offset = 0
+        [17999, 1, 37, 2800, 3162, 2, 6000].each do |frames|
+          render(divided, frames).should eq(expected[offset, frames * 2])
+          offset += frames * 2
+          if offset == 36000
+            source.outgoing.try(&.name).should eq("Intro")
+            source.current.name.should eq("Main")
+            source.fade_remaining.should eq(6000)
+          end
+        end
+        source.finished?.should be_true
+        source.outgoing.should be_nil
+      end
+    end
+
+    it "uses the queued beat for equal-power fades and lets a running fade finish before another jump" do
+      files do |streams|
+        sections = parts
+        sections[0] = Section.new("Intro", "a", 240.0, 1.0, 3.0, 0.5)
+        sections[1] = Section.new("Main", "b", 480.0, 2.0, 4.0, 1.0)
+        mixer = A::Mixer.new
+        source = A::PlaylistSource.new(A::MusicPlaylist.new(sections), streams)
+        mixer.play_source(source)
+        source.queue("Main", "beat")
+        source.remaining.should eq(12000)
+        source.cancel_jump
+        source.remaining.should eq(30000)
+        source.queue("Main", "beat")
+        render(mixer, 15000)
+        source.fade_remaining.should eq(3000)
+        source.queue("Intro", "beat")
+        source.remaining.should eq(3000)
+        pcm = render(mixer, 3000)
+        pcm[0].should be_close(-0.25 / ::Math.sqrt(2.0), 0.001)
+        source.current.name.should eq("Intro")
+        source.outgoing.try(&.name).should eq("Main")
+        render(mixer, 6001)[12000].should be_close(0.25, 0.001)
+        mixer.close
+      end
+    end
+
+    it "keeps separate cursors across same-file overlaps and repeated wraps" do
+      files do |streams|
+        a = Section.new("A", "a", 120.0, 0.5, 0.25, 0.125, "linear")
+        b = a.copy_with(name: "B", entry_beats: 0.0)
+        source = A::PlaylistSource.new(A::MusicPlaylist.new([a, b], true), streams)
+        mixer = A::Mixer.new
+        mixer.play_source(source)
+        pcm = render(mixer, 15001)
+        [4500, 7500, 10500, 13500].each { |frame| pcm[2 * frame].should be_close(0.125, 0.001) }
+        pcm[12000].should eq(0_f32)
+        pcm[18000].should be_close(0.25, 0.001)
+        mixer.voice_count.should eq(1)
+        mixer.close
+        source.fade_remaining.should eq(0)
+      end
+    end
+
+    it "rounds the section handoff once across repeated fractional fades" do
+      files do |streams|
+        section = parts.first.copy_with(length_beats: 100.5 / 24000, fade_beats: 10.5 / 24000)
+        source = A::PlaylistSource.new(A::MusicPlaylist.new([section], true), streams)
+        mixer = A::Mixer.new
+        mixer.play_source(source)
+        render(mixer, 9000)
+        source.position.should eq(0)
+        source.remaining.should eq(90)
+        mixer.close
+      end
+    end
+
+    it "holds a late beat request until the end and shortens a restored automatic fade" do
+      files do |streams|
+        sections = parts
+        sections[0] = sections.first.copy_with(fade_beats: 0.25)
+        source = A::PlaylistSource.new(A::MusicPlaylist.new(sections), streams)
+        mixer = A::Mixer.new
+        mixer.play_source(source)
+        source.queue("Main", "beat")
+        source.remaining.should eq(24000)
+        render(mixer, 23000)
+        source.cancel_jump
+        source.remaining.should eq(1)
+        render(mixer, 1)
+        source.fade_frames.should eq(999)
+        mixer.close
+      end
+    end
+
+    it "bounds oversized fades on short clips and rejects invalid settings" do
+      expect_raises(ArgumentError) { A::MusicPlaylist.new([parts.first.copy_with(fade_beats: -1.0)]) }
+      expect_raises(ArgumentError) { A::MusicPlaylist.new([parts.first.copy_with(curve: "unknown")]) }
+      files do |streams|
+        a = parts.first.copy_with(length_beats: 4.0 / 24000, fade_beats: 8.0)
+        b = parts.last.copy_with(length_beats: 3.0 / 12000)
+        source = A::PlaylistSource.new(A::MusicPlaylist.new([a, b]), streams)
+        source.remaining.should eq(2)
+        mixer = A::Mixer.new
+        mixer.play_source(source)
+        render(mixer, 10)
+        mixer.drain_events.first.sample_frame.should eq(5)
+      end
+    end
+
     it "round trips optional playlists without adding one to a stem-only asset" do
       stem = A::MusicStem.new("pad", "a")
       music = A::AdaptiveMusic.new(120.0, stems: [stem],
