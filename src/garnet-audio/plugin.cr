@@ -584,7 +584,11 @@ module Garnet::Audio
           @patches.delete(cue)
           @voices.delete(cue.id)
           @placements.delete(cue.id)
-          into << CueFinished.new(cue, completion.kind, completion.error)
+          event = CueFinished.new(cue, completion.kind, completion.error)
+          {% if flag?(:garnet_profile) %}
+            event.profile_voice = completion.voice
+          {% end %}
+          into << event
         end
       end
     end
@@ -816,6 +820,9 @@ module Garnet::Audio
         suspended = backend.suspended?
         interrupted = backend.interrupted?
         backend.close
+        {% if flag?(:garnet_profile) %}
+          @output.reset_profile_owners
+        {% end %}
         inline = Inline.new(@output)
         inline.sync_state(suspended, interrupted)
         @backend = inline
@@ -842,7 +849,9 @@ module Garnet::Audio
           end
         end
         {% if flag?(:garnet_profile) %}
-          backend.record_profile(w.resource?(Profile::Recorder), @events, @commands.size, @sample_rate)
+          recorder = w.resource?(Profile::Recorder)
+          backend.record_profile(recorder, @events, @commands.size, @sample_rate)
+          @output.record_voices(recorder, backend.readings, @events)
         {% end %}
         @events.clear
         @output.report(backend.stats, backend.sample_clock, backend.device_running?, backend.channel_meters)
@@ -865,6 +874,7 @@ module Garnet::Audio
       @interrupted = false
 
       {% if flag?(:garnet_profile) %}
+        getter readings = Array(VoiceReading).new(Mixer::DEFAULT_MAX_VOICES)
         @profile = Mixer::ProfileSnapshot.new
         @previous = Mixer::ProfileSnapshot.new
         @previous_clock = 0_u64
@@ -972,6 +982,7 @@ module Garnet::Audio
         headless.advance(commands, {frames, 0}.max)
         {% if flag?(:garnet_profile) %}
           @profile = headless.engine.mixer.profile_snapshot
+          headless.engine.capture_voices(@readings)
         {% end %}
         @sample_clock = headless.engine.mixer.sample_clock
         @channel_meters = headless.engine.snapshot_meters
@@ -1011,6 +1022,8 @@ module Garnet::Audio
       @shared_stats : PlaybackStats? = nil
       {% if flag?(:garnet_profile) %}
         @shared_profile = Mixer::ProfileSnapshot.new
+        @shared_readings = Array(VoiceReading).new(Mixer::DEFAULT_MAX_VOICES)
+        @worker_readings = Array(VoiceReading).new(Mixer::DEFAULT_MAX_VOICES)
       {% end %}
       @shared_clock = 0_u64
       @shared_running = false
@@ -1048,6 +1061,8 @@ module Garnet::Audio
         @lock.synchronize do
           {% if flag?(:garnet_profile) %}
             @profile = @shared_profile
+            @readings.clear
+            @readings.concat(@shared_readings)
           {% end %}
           @stats = @shared_stats
           @sample_clock = @shared_clock
@@ -1118,20 +1133,29 @@ module Garnet::Audio
           end
           last = now
           engine.drain(@overflow)
-          publish
+          {% unless flag?(:garnet_profile) %}
+            publish
+          {% end %}
           stats = device.try(&.stats)
           meters = engine.snapshot_meters
           {% if flag?(:garnet_profile) %}
             profile = engine.mixer.profile_snapshot
+            engine.capture_voices(@worker_readings)
           {% end %}
           @lock.synchronize do
             {% if flag?(:garnet_profile) %}
               @shared_profile = profile
+              @shared_readings, @worker_readings = @worker_readings, @shared_readings
             {% end %}
             @shared_stats = stats
             @shared_clock = engine.mixer.sample_clock
             @shared_running = started
             @shared_meters = meters
+            # The collector drains events before reading the snapshot.
+            # Publish after removing completed voices from it.
+            {% if flag?(:garnet_profile) %}
+              publish
+            {% end %}
             @wake.wait(@lock, @period) { } if !@closed && @commands.empty?
           end
         end
@@ -1171,3 +1195,7 @@ module Garnet::Audio
     end
   end
 end
+
+{% if flag?(:garnet_profile) %}
+  require "./voice_profile"
+{% end %}

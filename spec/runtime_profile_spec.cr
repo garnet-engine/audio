@@ -15,6 +15,70 @@ require "../src/garnet-audio/plugin"
   end
 
   describe "game audio profiles" do
+    it "attributes scheduled, playing, short and skipped cues to their original emitter" do
+      world = Garnet::World.new
+      world.add_plugin(Garnet::Audio::Plugin.new(device: false))
+      recorder = Garnet::Profile::Recorder.new(window: 8)
+      recorder.attach(world)
+      output = world.resource(Garnet::Audio::Output)
+      bell = world.spawn(Garnet::Name.new("Bell"))
+      handle = bell.handle
+      sound = Garnet::Audio::Sound.new(Slice(Float32).new(960, 0.2_f32))
+      delayed = output.play(sound, delay: 0.01, gain: 0.4, pan: -0.25)
+      short = output.play(sound)
+      skipped = output.play_at(sound, Garnet::Audio::Position.new(1000, 0, 0))
+      [delayed, short, skipped].each { |cue| output.profile_emitter(cue, bell) }
+      world.destroy(bell)
+      world.spawn(Garnet::Name.new("Ship"))
+      [0.005_f32, 0.006_f32, 0.02_f32].each do |dt|
+        start = Time.instant
+        world.frame(dt)
+        recorder.end_frame(world, start)
+      end
+      session = recorder.session
+      session.audio_voices.each do |row|
+        row.entity.should eq(handle)
+        session.name(row.name || raise "missing emitter").should eq("Bell")
+      end
+      rows = session.audio_voices.select { |row| row.cue == delayed.id }
+      rows.map(&.state.to_s).should eq(["Scheduled", "Playing", "Finished"])
+      rows.map(&.voice).uniq.size.should eq(1)
+      rows.first.voice.should_not be_nil
+      rows.first.gain.should eq(0.4_f32)
+      rows.first.pan.should eq(-0.25_f32)
+      rows.first.kind.clip?.should be_true
+      rejected = session.audio_voices.find! { |row| row.cue == skipped.id }
+      rejected.state.skipped?.should be_true
+      rejected.voice.should be_nil
+      completed = session.audio_voices.select { |row| row.cue == short.id }
+      completed.map(&.state.to_s).should eq(["Playing", "Finished"])
+      completed.last.voice.should eq(completed.first.voice)
+    ensure
+      world.try &.close
+    end
+
+    it "preserves the terminal voice when playback fits inside one block" do
+      world = Garnet::World.new
+      world.add_plugin(Garnet::Audio::Plugin.new(device: false))
+      recorder = Garnet::Profile::Recorder.new(window: 2)
+      recorder.attach(world)
+      output = world.resource(Garnet::Audio::Output)
+      cue = output.play(Garnet::Audio::Sound.new(Slice[0.1_f32, 0.1_f32]))
+      output.profile_emitter(cue, world.spawn(Garnet::Name.new("Tap")))
+      start = Time.instant
+      world.frame(0.01_f32)
+      recorder.end_frame(world, start)
+      session = recorder.session
+      session.audio_voices.size.should eq(1)
+      row = session.audio_voices.first
+      row.state.finished?.should be_true
+      row.cue.should eq(cue.id)
+      row.voice.should_not be_nil
+      session.name(row.name || raise "no emitter").should eq("Tap")
+    ensure
+      world.try &.close
+    end
+
     it "round trips distinct PCM storage, scheduled voices and per-frame work through a profile session" do
       world = Garnet::World.new
       world.add_plugin(Garnet::Audio::Plugin.new(device: false))
@@ -69,7 +133,8 @@ require "../src/garnet-audio/plugin"
       recorder = Garnet::Profile::Recorder.new(window: 8)
       recorder.attach(world)
       sound = Garnet::Audio::Sound.new(Slice(Float32).new(960, 0_f32))
-      output.play(sound, loop_frames: {0, 480})
+      loop_cue = output.play(sound, loop_frames: {0, 480})
+      output.profile_emitter(loop_cue, world.spawn(Garnet::Name.new("Surf")))
       start = Time.instant
       world.frame(0_f32)
       recorder.end_frame(world, start)
@@ -84,6 +149,10 @@ require "../src/garnet-audio/plugin"
         break if output.sample_clock > 0 && audio_counters(recorder.session, recorder.frame_index - 1)["audio.voices"] == 1
         raise "Mixer did not publish its voice" if Time.instant > deadline
       end
+      sample = recorder.session.audio_voices.last
+      sample.cue.should eq(loop_cue.id)
+      sample.kind.clip?.should be_true
+      recorder.session.name(sample.name || raise "no emitter").should eq("Surf")
       clock = output.sample_clock
       start = Time.instant
       world.frame(0_f32)
@@ -98,6 +167,7 @@ require "../src/garnet-audio/plugin"
       switched = audio_counters(recorder.session, recorder.frame_index - 1)
       switched["audio.render_frames"].should eq(240)
       switched["audio.voices"].should eq(0)
+      recorder.session.audio_voices.any? { |row| row.frame == recorder.frame_index - 1 }.should be_false
       switched.has_key?("audio.underrun_frames").should be_false
     ensure
       world.try &.close

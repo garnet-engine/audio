@@ -572,7 +572,9 @@ module Garnet::Audio
     getter sample_rate : Int32
     getter sample_clock = 0_u64
 
-    def initialize(@sample_rate = SAMPLE_RATE, @max_voices : Int32 = 128)
+    DEFAULT_MAX_VOICES = 128
+
+    def initialize(@sample_rate = SAMPLE_RATE, @max_voices : Int32 = DEFAULT_MAX_VOICES)
       Audio.check_rate(sample_rate)
       raise ArgumentError.new("Audio mixer requires a positive voice limit") unless @max_voices > 0
     end
