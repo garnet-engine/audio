@@ -44,6 +44,19 @@ module Garnet::Audio
       event? ? "trigger" : "signal"
     end
 
+    # A Clip produces audio and independent timing events. The editor and
+    # compiler use the same names and types for all source ports.
+    def output_ports : Hash(String, String)
+      return {} of String => String if output?
+      ports = {"out" => output_type}
+      if clip?
+        ports["finished"] = "trigger"
+        ports["looped"] = "trigger"
+        ports["stopped"] = "trigger"
+      end
+      ports
+    end
+
     def category : String
       return "Trigger" if event?
       case self
@@ -75,7 +88,7 @@ module Garnet::Audio
       in .sine?, .triangle? then [hz]
       in .pulse?            then [hz, PatchPin.new("width", 0.5, 0.01, 0.99)]
       in .noise?            then [] of PatchPin
-      in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false), PatchPin.event]
+      in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false), PatchPin.event, PatchPin.event("stop")]
       in .lfo?              then [PatchPin.new("frequency", 2.0, 0.0, 100.0), PatchPin.new("depth", 0.5, 0.0, 1.0)]
       in .envelope?         then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0), PatchPin.event]
       in .add?, .multiply?, .mix?
@@ -85,12 +98,16 @@ module Garnet::Audio
       in .low_pass?, .high_pass? then [signal, PatchPin.new("cutoff", 1400.0, 1.0, 20000.0, 1.0)]
       in .drive?                 then [signal, PatchPin.new("amount", 1.0, 0.0, 32.0)]
       in .pan?                   then [signal, PatchPin.new("position", 0.0, -1.0, 1.0)]
-      in .output?                then [signal, PatchPin.new("gain", 0.2, 0.0, 1.0)]
+      in .output?                then [signal, PatchPin.new("gain", 0.2, 0.0, 1.0), PatchPin.event("finish")]
       end
     end
   end
 
-  record PatchNode, id : String, op : PatchOp, values : Array(Float64), inputs : Array(Int32), clip : String?, definition : String? = nil do
+  record PatchNode, id : String, op : PatchOp, values : Array(Float64), inputs : Array(Int32), clip : String?, definition : String? = nil, source_ports : Array(String)? = nil do
+    def source_port(input : Int32) : String
+      source_ports.try(&.[input]) || "out"
+    end
+
     # A parent wire takes ownership of a child control.
     def live_parameter?
       op.parameter? && inputs[0] < 0
@@ -117,7 +134,7 @@ module Garnet::Audio
     getter output : Int32
     @tree : JSON::Any
     @raw : Hash(String, JSON::Any)
-    @links = {} of Tuple(String, String) => String
+    @links = {} of Tuple(String, String) => Tuple(String, String)
     @indices = {} of String => Int32
     @visiting = Set(String).new
 
@@ -224,15 +241,19 @@ module Garnet::Audio
       offset = @program.size
       child.program.each do |unit|
         inputs = unit.inputs.map { |index| index < 0 ? -1 : offset + index }
+        ports = unit.source_ports
         values = unit.values
         if pin = child.ports.index { |port| port.name == unit.id }
           inputs[0] = sources[pin]
+          if unit.op.trigger?
+            ports = [instance.source_port(pin)]
+          end
           if unit.op.parameter?
             values = values.dup
             values[0] = instance.values[pin]
           end
         end
-        @program << unit.copy_with(id: "#{instance.id}.#{unit.id}", inputs: inputs, values: values)
+        @program << unit.copy_with(id: "#{instance.id}.#{unit.id}", inputs: inputs, values: values, source_ports: ports)
       end
     end
 
@@ -269,15 +290,15 @@ module Garnet::Audio
     private def connect(edge)
       source, port = endpoint(edge["from"])
       target, input = endpoint(edge["to"])
-      raise ArgumentError.new("Invalid output #{source}.#{port}") if port != "out" || kind(source).output?
+      type = kind(source).output_ports[port]? || raise ArgumentError.new("Invalid output #{source}.#{port}")
       pin = pins(target).find { |entry| entry.name == input && entry.connect }
       raise ArgumentError.new("Invalid input #{target}.#{input}") unless pin
-      unless pin.trigger == kind(source).event?
-        raise ArgumentError.new("Cannot wire #{kind(source).output_type} to #{pin.port_type} input #{target}.#{input}")
+      unless pin.port_type == type
+        raise ArgumentError.new("Cannot wire #{type} to #{pin.port_type} input #{target}.#{input}")
       end
       key = {target, input}
       raise ArgumentError.new("Multiple sources for #{target}.#{input}") if @links.has_key?(key)
-      @links[key] = source
+      @links[key] = {source, port}
     end
 
     private def compile(id : String) : Int32
@@ -288,14 +309,13 @@ module Garnet::Audio
       key = definition(id)
       pins = node_pins(op, key)
       values = read_values(id, op, pins, props)
-      inputs = pins.map do |pin|
-        source = @links[{id, pin.name}]?
-        source ? compile(source) : -1
-      end
+      links = pins.map { |pin| @links[{id, pin.name}]? }
+      inputs = links.map { |link| link ? compile(link[0]) : -1 }
+      ports = links.map { |link| link ? link[1] : "out" } if links.any? { |link| link && link[1] != "out" }
       clip = props["clip"]?.try(&.as_s) if op.clip?
       raise ArgumentError.new("Select a clip for #{id}") if op.clip? && !clip.try(&.presence)
       @visiting.delete(id)
-      @nodes << PatchNode.new(id, op, values, inputs, clip, key)
+      @nodes << PatchNode.new(id, op, values, inputs, clip, key, ports)
       @indices[id] = @nodes.size - 1
     end
 

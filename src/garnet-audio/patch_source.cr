@@ -4,6 +4,22 @@ require "./patch_stream"
 module Garnet::Audio
   # Each voice owns its phase, random stream, filters and control ramps.
   class PatchSource < SoundSource
+    # Bind each wire once. Every consumer sees the same frame stamp, even
+    # if the producer fires on adjacent samples or has several event ports.
+    private class Pulse
+      getter count = 0_i64
+      getter last_frame : Int64?
+
+      def snapshot
+        {count: @count, last_frame: @last_frame}
+      end
+
+      def fire(frame)
+        @last_frame = frame
+        @count += 1
+      end
+    end
+
     private class Unit
       getter left = 0.0
       getter right = 0.0
@@ -20,15 +36,29 @@ module Garnet::Audio
       @started : Int64? = nil
       @due : Float64? = nil
       @hits : Array(Int64)?
-      getter? fired = false
-      getter hit_count = 0_i64
-      getter last_hit : Int64?
+      @event_inputs : Array(Pulse?)
+      @pulse : Pulse?
+      @finished : Pulse?
+      @looped : Pulse?
+      @stopped : Pulse?
+      @playing = false
 
-      def initialize(@node : PatchNode, units : Array(Unit), clips, streams)
+      def initialize(@node : PatchNode, units : Array(Unit), clips, streams, events)
         @input = @node.inputs.map { |index| index < 0 ? nil : units[index] }
+        @event_inputs = @input.map_with_index do |source, index|
+          next unless source
+          port = @node.source_port(index)
+          id = source.node.id
+          events[port == "out" ? id : "#{id}.#{port}"]?
+        end
         @value = @node.values.first? || 0.0
         @hits = Array(Int64).new(MAX_HITS) if @node.live_trigger?
+        @pulse = events[@node.id] = Pulse.new if @node.op.event?
         if name = @node.clip
+          @finished = events["#{@node.id}.finished"] = Pulse.new
+          @looped = events["#{@node.id}.looped"] = Pulse.new
+          @stopped = events["#{@node.id}.stopped"] = Pulse.new
+          @playing = @input[2].nil?
           @clip = clips[name]?
           unless @clip
             file = streams[name]? || raise ArgumentError.new("Missing patch clip #{name}")
@@ -64,12 +94,16 @@ module Garnet::Audio
         hits.insert(index, frame)
       end
 
-      private def event(index)
-        @input[index].try(&.fired?) || false
+      private def event(index, frame)
+        @event_inputs[index].try(&.last_frame) == frame
+      end
+
+      def finish?(frame)
+        event(2, frame)
       end
 
       private def external_hit(frame)
-        return event(0) if @input[0]
+        return event(0, frame) if @input[0]
         hits = @hits || return false
         if hits.last? == frame
           hits.pop
@@ -80,8 +114,8 @@ module Garnet::Audio
       end
 
       private def timed_hit(frame, rate, repeat)
-        start = event(0) || (repeat && frame.zero? && !@input[0])
-        if event(1)
+        start = event(0, frame) || (repeat && frame.zero? && !@input[0])
+        if event(1, frame)
           @due = nil
         elsif start
           @due = repeat ? frame.to_f64 : frame + input(2).clamp(0.0, 60.0) * rate
@@ -94,15 +128,12 @@ module Garnet::Audio
       end
 
       private def fire(op, frame, rate)
-        @fired = case op
-                 when .trigger?       then external_hit(frame)
-                 when .trigger_merge? then event(0) || event(1)
-                 else                      timed_hit(frame, rate, op.trigger_repeat?)
-                 end
-        if @fired
-          @last_hit = frame
-          @hit_count += 1
-        end
+        hit = case op
+              when .trigger?       then external_hit(frame)
+              when .trigger_merge? then event(0, frame) || event(1, frame)
+              else                      timed_hit(frame, rate, op.trigger_repeat?)
+              end
+        @pulse.try(&.fire(frame)) if hit
       end
 
       def step(frame, rate, rng)
@@ -116,17 +147,12 @@ module Garnet::Audio
           @left = @right = oscillator(op, rate)
         when .noise?
           @left = @right = rng.rand * 2.0 - 1.0
-        when .envelope?, .clip?
-          if event(2)
-            @phase = 0.0
-            @started = frame
-          end
+        when .envelope?
+          @started = frame if event(2, frame)
           return if @input[2] && !@started
-          if op.envelope?
-            @left = @right = envelope((frame - (@started || 0_i64)) / rate)
-          else
-            sample_clip(rate)
-          end
+          @left = @right = envelope((frame - (@started || 0_i64)) / rate)
+        when .clip?
+          sample_clip(frame, rate)
         else
           @left = process(op, false, rate)
           @right = process(op, true, rate)
@@ -163,12 +189,26 @@ module Garnet::Audio
         (1.0 - (time - attack) / decay).clamp(0.0, 1.0)
       end
 
-      private def sample_clip(rate)
-        if stream = @stream
-          interpolate(stream, rate, rate)
-        elsif clip = @clip
-          interpolate(clip, clip.sample_rate, rate)
+      private def sample_clip(frame, rate)
+        if event(3, frame)
+          stop_clip(@stopped, frame) if @playing
+          return
+        elsif event(2, frame)
+          @phase = 0.0
+          @playing = true
         end
+        return unless @playing
+        if stream = @stream
+          interpolate(stream, rate, rate, frame)
+        elsif clip = @clip
+          interpolate(clip, clip.sample_rate, rate, frame)
+        end
+      end
+
+      private def stop_clip(pulse, frame)
+        @left = @right = 0.0
+        @playing = false
+        pulse.try(&.fire(frame))
       end
 
       private def pair(clip : Sound, index)
@@ -182,15 +222,15 @@ module Garnet::Audio
         stream.at(index)
       end
 
-      private def interpolate(clip, clip_rate, rate)
+      private def interpolate(clip, clip_rate, rate, frame)
         looping = input(1) >= 0.5
         i = @phase.to_i64
         a = pair(clip, i)
         unless a
-          unless looping
-            @left = @right = 0.0
-            return
-          end
+          # Looking ahead for interpolation must never fire a hit early.
+          # Fire when the playback cursor actually crosses the boundary.
+          return stop_clip(@finished, frame) unless looping
+          @looped.try(&.fire(frame))
           @phase %= clip.frames
           i = @phase.to_i64
           a = pair(clip, i) || raise Error.new("Patch clip ended on rewind")
@@ -237,6 +277,7 @@ module Garnet::Audio
 
     getter patch : SoundPatch
     @units = [] of Unit
+    @events = {} of String => Pulse
     @triggers = {} of String => Unit
     @parameters = {} of String => Unit
     @rng : Random
@@ -247,7 +288,7 @@ module Garnet::Audio
                    *, streams : Hash(String, MusicStream) = {} of String => MusicStream)
       @rng = Random.new(@patch.seed)
       @patch.program.each do |node|
-        unit = Unit.new(node, @units, clips, streams)
+        unit = Unit.new(node, @units, clips, streams, @events)
         @triggers[node.id] = unit if node.live_trigger?
         @parameters[node.id] = unit if node.live_parameter?
         unit.stream.try { |stream| @streams << stream }
@@ -256,7 +297,7 @@ module Garnet::Audio
       # Preserve the ability to set disconnected top-level defaults.
       (@patch.output + 1...@patch.nodes.size).each do |index|
         node = @patch.nodes[index]
-        @parameters[node.id] = Unit.new(node, @units, clips, streams) if node.op.parameter?
+        @parameters[node.id] = Unit.new(node, @units, clips, streams, @events) if node.op.parameter?
       end
     end
 
@@ -273,9 +314,12 @@ module Garnet::Audio
     end
 
     def trigger_state
-      @units.each_with_object({} of String => NamedTuple(count: Int64, last_frame: Int64?)) do |unit, result|
-        result[unit.node.id] = {count: unit.hit_count, last_frame: unit.last_hit} if unit.node.op.event?
-      end
+      @events.transform_values(&.snapshot)
+    end
+
+    # Read a single meter without copying the entire graph's trigger history.
+    def trigger_state(name : String)
+      @events[name]?.try(&.snapshot)
     end
 
     def stream_count : Int32
@@ -314,6 +358,11 @@ module Garnet::Audio
       last = @units.last
       count.times do |i|
         @units.each(&.step(@frame, sample_rate, @rng))
+        # Like duration, only the outer Output controls the voice lifetime.
+        if last.finish?(@frame)
+          close
+          return i
+        end
         output[i * 2] = last.left.to_f32
         output[i * 2 + 1] = last.right.to_f32
         @frame += 1
