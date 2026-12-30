@@ -1,5 +1,5 @@
 require "spec"
-require "../src/garnet-audio"
+require "../src/garnet-audio/plugin"
 
 module PlaylistSpec
   alias A = Garnet::Audio
@@ -29,6 +29,206 @@ module PlaylistSpec
     pcm = Slice(Float32).new(frames * 2)
     mixer.render(pcm)
     pcm
+  end
+
+  def self.song(list, bus = "music")
+    A::AdaptiveMusic.new(120.0, 2, bus,
+      stems: [A::MusicStem.new("pad", "unused.wav")],
+      states: {"default" => A::MusicState.new("default", {"pad" => 1_f32})}, playlist: list)
+  end
+
+  describe "Playlist game cues" do
+    it "matches direct rendering across cancellation, retargeting, a bar jump and an overlap" do
+      files do |streams|
+        intro = Section.new("Intro", "a", 240.0, fade_beats: 0.5, curve: "linear")
+        list = A::MusicPlaylist.new([intro, parts.last], true)
+        game = A::Headless.new
+        output = game.output
+        mixer = A::Mixer.new
+        source = A::PlaylistSource.new(list, streams, beats_per_bar: 2)
+        mixer.play_source(source)
+        cue = output.play_playlist(song(list), streams)
+        streams.clear
+        list.sections.clear
+        output.playlist_status(cue).should be_nil
+        compare = ->(frames : Int32) { game.render(frames).should eq(render(mixer, frames)) }
+        compare.call(500)
+        output.queue_section(cue, "Intro", "beat")
+        output.cancel_jump(cue)
+        compare.call(100)
+        output.playlist_status(cue).as(A::PlaylistStatus).remaining.should eq(42000 - 600)
+        output.queue_section(cue, "Intro")
+        output.queue_section(cue, "Main", "bar")
+        source.queue("Main", "bar")
+        compare.call(200)
+        before = output.playlist_status(cue).as(A::PlaylistStatus)
+        before.queued.should eq("Main")
+        before.remaining.should eq(24000 - 800)
+        compare.call(23251)
+        status = output.playlist_status(cue).as(A::PlaylistStatus)
+        status.section.should eq("Main")
+        status.bpm.should eq(240.0)
+        status.position.should eq(51)
+        status.queued.should be_nil
+        status.outgoing.should eq("Intro")
+        status.curve.should eq("linear")
+        status.fade_frames.should eq(6000)
+        status.fade_remaining.should eq(5949)
+        before.section.should eq("Intro")
+        compare.call(13001)
+        game.engine.mixer.voice_count.should eq(1)
+        game.events.should be_empty
+        output.stop(cue)
+        output.cancel_jump(cue)
+        output.queue_section(cue, "Main")
+        output.stop(cue)
+        game.render(1).first.should eq(0_f32)
+        output.playlist_status(cue).should be_nil
+        game.events.should eq([A::CueFinished.new(cue, :stopped)])
+      ensure
+        game.try(&.close)
+        mixer.try(&.close)
+      end
+    end
+
+    it "starts by name, uses the authored bus, and releases the cue on natural completion" do
+      files do |streams|
+        mix = A::MixerConfig.new(buses: [A::BusConfig.new("score", gain: 0.5_f32)])
+        game = A::Headless.new(A::Output.new(mixer_config: mix))
+        output = game.output
+        music = song(A::MusicPlaylist.new(parts), "score")
+        cue = output.play_playlist(music, streams, start: "Main")
+        game.render(1).first.should be_close(-0.25, 0.001)
+        output.playlist_status(cue).as(A::PlaylistStatus).remaining.should eq(11999)
+        game.render(11999)
+        output.playlist_status(cue).should be_nil
+        output.queue_section(cue, "Intro")
+        game.render(1)
+        game.events.should eq([A::CueFinished.new(cue, :finished)])
+      ensure
+        game.try(&.close)
+      end
+    end
+
+    it "isolates failed starts and leaves valid jumps intact after an invalid request" do
+      files do |streams|
+        game = A::Headless.new
+        output = game.output
+        music = song(A::MusicPlaylist.new(parts))
+        expect_raises(ArgumentError) { output.play_playlist(song(nil), streams) }
+        expect_raises(ArgumentError) { output.play_playlist(music, streams, start: "gone") }
+        bad = output.play_playlist(music, {"a" => streams["a"]})
+        cue = output.play_playlist(music, streams)
+        output.queue_section(cue, "Main")
+        output.queue_section(cue, "gone")
+        output.queue_section(cue, "Intro", "wrong")
+        game.render(1)
+        events = game.events
+        events.size.should eq(3)
+        failure = events.first.as(A::CueFinished)
+        failure.cue.should eq(bad)
+        failure.kind.failed?.should be_true
+        events[1].as(A::OutputError).message.should contain("gone")
+        events[2].as(A::OutputError).message.should contain("beat")
+        output.playlist_status(bad).should be_nil
+        output.playlist_status(cue).as(A::PlaylistStatus).queued.should eq("Main")
+        game.engine.mixer.voice_count.should eq(1)
+      ensure
+        game.try(&.close)
+      end
+    end
+
+    it "uses the output rate for section times and rejects measurements at a different rate" do
+      files do |streams|
+        game = A::Headless.new(A::Output.new(24000))
+        output = game.output
+        music = song(A::MusicPlaylist.new(parts))
+        bad = output.play_playlist(music, streams)
+        measured = streams.transform_values { |stream| A::MusicStream.measure(stream.path, output.sample_rate) }
+        cue = output.play_playlist(music, measured)
+        game.render(12001)
+        status = output.playlist_status(cue).as(A::PlaylistStatus)
+        status.section.should eq("Main")
+        status.position.should eq(1)
+        status.remaining.should eq(5999)
+        failure = game.events.first.as(A::CueFinished)
+        failure.cue.should eq(bad)
+        failure.kind.failed?.should be_true
+        failure.error.to_s.should contain("24000")
+      ensure
+        game.try(&.close)
+      end
+    end
+
+    it "recovers after the mixer rejects a playlist at voice capacity" do
+      files do |streams|
+        game = A::Headless.new
+        output = game.output
+        clip = A::Sound.new(Slice(Float32).new(2, 0_f32))
+        A::Mixer::DEFAULT_MAX_VOICES.times { output.play(clip) }
+        music = song(A::MusicPlaylist.new(parts))
+        rejected = output.play_playlist(music, streams)
+        game.render(1)
+        failures = game.events.select(A::CueFinished).select(&.kind.failed?)
+        failures.map(&.cue).should eq([rejected])
+        failures.first.error.to_s.should contain("capacity")
+        output.playlist_status(rejected).should be_nil
+        cue = output.play_playlist(music, streams)
+        game.render(1).first.should be_close(0.25, 0.001)
+        output.playlist_status(cue).as(A::PlaylistStatus).position.should eq(1)
+      ensure
+        game.try(&.close)
+      end
+    end
+
+    it "publishes pending jumps and stops through the device thread even while suspended" do
+      files do |streams|
+        world = Garnet::World.new
+        world.add_plugin(A::Plugin.new(device: true))
+        world.resource(Garnet::Lifecycle).dispatch(:suspend)
+        output = world.resource(A::Output)
+        cue = output.play_playlist(song(A::MusicPlaylist.new(parts, true)), streams)
+        output.queue_section(cue, "Main", "beat")
+        deadline = Time.instant + 5.seconds
+        until output.playlist_status(cue).try(&.queued) == "Main"
+          fail "Queued jump did not reach the world" if Time.instant > deadline
+          world.frame(0_f32)
+          sleep 2.milliseconds
+        end
+        output.playlist_status(cue).as(A::PlaylistStatus).position.should eq(0)
+        output.stop(cue)
+        stopped = false
+        until stopped
+          fail "Playlist failed to stop" if Time.instant > deadline
+          world.frame(0_f32)
+          world.events(A::CueFinished) { |event| stopped = true if event.cue == cue && event.kind.stopped? }
+          sleep 2.milliseconds
+        end
+        output.playlist_status(cue).should be_nil
+      ensure
+        world.try(&.close)
+      end
+    end
+
+    it "publishes independent playheads through the world and clears them at shutdown" do
+      files do |streams|
+        world = Garnet::World.new
+        world.add_plugin(A::Plugin.new(device: false))
+        output = world.resource(A::Output)
+        music = song(A::MusicPlaylist.new(parts, true))
+        one = output.play_playlist(music, streams)
+        two = output.play_playlist(music, streams, start: "Main")
+        world.frame(0.01_f32)
+        output.playlist_status(one).as(A::PlaylistStatus).section.should eq("Intro")
+        output.playlist_status(two).as(A::PlaylistStatus).section.should eq("Main")
+        output.stop(one)
+        world.frame(0.01_f32)
+        output.playlist_status(one).should be_nil
+        output.playlist_status(two).as(A::PlaylistStatus).position.should eq(960)
+        world.close
+        output.playlist_status(two).should be_nil
+      end
+    end
   end
 
   describe A::PlaylistSource do
