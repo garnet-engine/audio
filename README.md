@@ -329,8 +329,33 @@ Other destinations use a one-beat linear fade at the next beat.
 ]
 ```
 
-Load stem and accent sounds into the player's sound table keyed by their
-authored paths. Start the player and call `player.transition_to("combat")`
+Key sounds by their authored paths. Keep short sounds and one-shot accents
+in the sound table. For long stems, supply a separate `streams` table.
+Each stem opens its own decoder, even when two stems use the same recording.
+If a recording is also an accent, supply it in both tables.
+
+```crystal
+streams = {} of String => Garnet::Audio::MusicStream
+anchors = music.loop_sounds
+music.stems.map(&.sound).uniq.each do |name|
+  path = paths.fetch(name) { raise "Missing music asset #{name}" }
+  streams[name] = if anchors.includes?(name)
+                    Garnet::Audio::MusicStream.measure(path, mixer.sample_rate)
+                  else
+                    Garnet::Audio::MusicStream.new(path)
+                  end
+end
+player = Garnet::Audio::AdaptiveMusicPlayer.new(music, accents, mixer, streams: streams)
+player.start
+```
+
+Prepare the table during loading. `measure` reads a loop anchor in blocks
+to count its exact frames after resampling. It yields the running count
+to an optional block for cancellation or progress. Repeat the measurement
+if the recording or mixer rate changes. Other stems need no scan.
+Playback uses the same decoder buffers and seek behavior as `play_stream`.
+
+Call `player.transition_to("combat")`
 on the mixer owner. It returns the scheduled frame and fade duration in
 frames. Continue draining mixer completion events for one-shot accents.
 
