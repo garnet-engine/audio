@@ -2,6 +2,7 @@ require "garnet-runtime"
 require "garnet-jobs/pipeline"
 require "garnet-jobs/owner_thread"
 require "../garnet-audio"
+require "./playlist_cues"
 
 module Garnet::Audio
   # Identifies a sound started through `Output`. Unlike a `Voice`, a cue is
@@ -486,7 +487,8 @@ module Garnet::Audio
 
     # Returns the live voice for *cue*, or `nil` once it has finished.
     def voice(cue : Cue) : Voice?
-      @voices[cue.id]?
+      active = @voices[cue.id]?
+      active if active && @mixer.active?(active)
     end
 
     # Returns the current listeners.
@@ -505,13 +507,15 @@ module Garnet::Audio
       track(cue) { @mixer.play_stream(path, bus(channel), gain, pan, loop: loop, region: region, pitch: pitch) }
     end
 
+    private def asset_bus(name)
+      channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
+      @routes[name]? || (channel ? bus(channel) : @mixer.master)
+    end
+
     # :nodoc:
     def patch_cue(cue, source) : Nil
       track(cue) do
-        name = source.patch.bus
-        channel = name == "sfx" ? Channel::Effects : Channel.parse?(name)
-        target = @routes[name]? || (channel ? bus(channel) : @mixer.master)
-        voice = @mixer.play_source(source, bus: target)
+        voice = @mixer.play_source(source, bus: asset_bus(source.patch.bus))
         @patches[cue] = source
         voice
       end
@@ -529,8 +533,7 @@ module Garnet::Audio
 
     # :nodoc:
     def music_cue(cue, song, clips, files) : Nil
-      channel = song.bus == "sfx" ? Channel::Effects : Channel.parse?(song.bus)
-      route = @routes[song.bus]? || (channel ? bus(channel) : @mixer.master)
+      route = asset_bus(song.bus)
       player = AdaptiveMusicPlayer.new(song, clips, @mixer, route, streams: files)
       player.start
       player.voices.each_value { |voice| @music_owners[voice] = cue }
@@ -666,6 +669,7 @@ module Garnet::Audio
           music_completion(owner, completion, into)
         elsif cue = @cues.delete(completion.voice)
           @patches.delete(cue)
+          @playlists.delete(cue)
           @voices.delete(cue.id)
           @placements.delete(cue.id)
           event = CueFinished.new(cue, completion.kind, completion.error)
@@ -680,6 +684,7 @@ module Garnet::Audio
     # :nodoc:
     def close : Nil
       @patches.clear
+      @playlists.clear
       @songs.clear
       @music_owners.clear
       @active_patterns.clear
@@ -816,6 +821,7 @@ module Garnet::Audio
       block = @block[0, @size]
       @engine.mixer.render(block) if frames > 0
       @recorded.concat(block) if @recording
+      @output.report_playlists(@engine)
       @output.report(nil, @engine.mixer.sample_clock, false, @engine.snapshot_meters)
       block
     end
@@ -830,6 +836,7 @@ module Garnet::Audio
     # Releases the mixer's decoders.
     def close : Nil
       @engine.close
+      @output.report_playlists
     end
   end
 
@@ -906,6 +913,7 @@ module Garnet::Audio
         suspended = backend.suspended?
         interrupted = backend.interrupted?
         backend.close
+        @output.report_playlists
         {% if flag?(:garnet_profile) %}
           @output.reset_profile_owners
         {% end %}
@@ -927,7 +935,7 @@ module Garnet::Audio
         backend = @backend || next
         @output.take(@commands)
         backend.submit(@commands, seconds)
-        backend.collect(@events)
+        backend.collect(@events, @output)
         @events.each do |event|
           case event
           in CueFinished then w.emit(event)
@@ -946,6 +954,7 @@ module Garnet::Audio
 
     def close(world : World) : Nil
       @backend.try &.close
+      @output.report_playlists
       @backend = nil
       world.remove_resource(Output) if world.resource?(Output).same?(@output)
     end
@@ -1040,7 +1049,7 @@ module Garnet::Audio
       end
 
       abstract def submit(commands : Array(Output::Command), seconds : Float32) : Nil
-      abstract def collect(into : Array(CueFinished | OutputError)) : Nil
+      abstract def collect(into : Array(CueFinished | OutputError), output : Output) : Nil
       abstract def close : Nil
 
       protected def update(&) : Nil
@@ -1075,7 +1084,7 @@ module Garnet::Audio
         @channel_meters = headless.engine.snapshot_meters
       end
 
-      def collect(into : Array(CueFinished | OutputError)) : Nil
+      def collect(into : Array(CueFinished | OutputError), output : Output) : Nil
         @headless.try &.drain(into)
       end
 
@@ -1112,6 +1121,8 @@ module Garnet::Audio
         @shared_readings = Array(VoiceReading).new(Mixer::DEFAULT_MAX_VOICES)
         @worker_readings = Array(VoiceReading).new(Mixer::DEFAULT_MAX_VOICES)
       {% end %}
+      @shared_playlists = Array(PlaylistStatus).new(Mixer::DEFAULT_MAX_VOICES)
+      @worker_playlists = Array(PlaylistStatus).new(Mixer::DEFAULT_MAX_VOICES)
       @shared_clock = 0_u64
       @shared_running = false
       @shared_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
@@ -1143,7 +1154,7 @@ module Garnet::Audio
         @lock.synchronize { @wake.signal } if sent > 0
       end
 
-      def collect(into : Array(CueFinished | OutputError)) : Nil
+      def collect(into : Array(CueFinished | OutputError), output : Output) : Nil
         @completions.drain { |event| into << event }
         @lock.synchronize do
           {% if flag?(:garnet_profile) %}
@@ -1151,6 +1162,7 @@ module Garnet::Audio
             @readings.clear
             @readings.concat(@shared_readings)
           {% end %}
+          output.report_playlists(@stopped.get(:acquire) ? nil : @shared_playlists)
           @stats = @shared_stats
           @sample_clock = @shared_clock
           @device_running = @shared_running
@@ -1220,11 +1232,9 @@ module Garnet::Audio
           end
           last = now
           engine.drain(@overflow)
-          {% unless flag?(:garnet_profile) %}
-            publish
-          {% end %}
           stats = device.try(&.stats)
           meters = engine.snapshot_meters
+          engine.capture_playlists(@worker_playlists)
           {% if flag?(:garnet_profile) %}
             profile = engine.mixer.profile_snapshot
             engine.capture_voices(@worker_readings)
@@ -1234,15 +1244,14 @@ module Garnet::Audio
               @shared_profile = profile
               @shared_readings, @worker_readings = @worker_readings, @shared_readings
             {% end %}
+            @shared_playlists, @worker_playlists = @worker_playlists, @shared_playlists
             @shared_stats = stats
             @shared_clock = engine.mixer.sample_clock
             @shared_running = started
             @shared_meters = meters
-            # The collector drains events before reading the snapshot.
-            # Publish after removing completed voices from it.
-            {% if flag?(:garnet_profile) %}
-              publish
-            {% end %}
+            # Once the world receives a completion it must also see the
+            # snapshot without that cue, even when profiling is disabled.
+            publish
             @wake.wait(@lock, @period) { } if !@closed && @commands.empty?
           end
         end

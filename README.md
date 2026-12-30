@@ -583,6 +583,41 @@ length in beats. Omit the length to play to the end of the recording.
 For example, at 120 BPM, `entry_beats: 2` skips the first second.
 The tempo sets the timing grid and leaves the recorded pitch and speed alone.
 
+Use the game's `Output` to play the same playlist you audition in Sound.
+Measure each unique recording once when loading the level. Omit `start:`
+to begin at the first section, or pass the section name.
+
+```crystal
+list = music.playlist || raise "Choose a song with a playlist"
+streams = list.sounds.to_h do |sound|
+  {sound, Garnet::Audio::MusicStream.measure(paths[sound], output.sample_rate)}
+end
+cue = output.play_playlist(music, streams, start: "Intro")
+
+# When combat starts, enter the chorus on the next bar.
+output.queue_section(cue, "Chorus", "bar")
+```
+
+Use `"beat"` for a faster response or `"end"` (the default) to finish
+the current section. Another request replaces the destination.
+Call `output.cancel_jump(cue)` to restore the authored order. Each cue has
+its own playhead and uses the song's bus. `output.stop(cue)` closes the
+recordings for that cue, including any outgoing fade.
+
+After the audio phase, `output.playlist_status(cue)` returns an immutable
+reading or `nil` if playback has yet to start or has ended. Read `section`,
+`sound`, `bpm`, `position`, `queued` and `remaining` to follow a jump.
+During the overlap, `outgoing`, `curve`, `fade_frames` and `fade_remaining`
+describe the fade. Frame counts follow the mixer timeline. Device buffering
+can delay what you hear. Schedule jumps through the cue to hit a musical
+boundary even when game frames arrive late.
+
+Missing playlists and unknown starting sections raise `ArgumentError` on
+the world thread. Failed starts, natural finishes and stops report
+`CueFinished`. A bad jump reports `OutputError` and preserves the prior plan.
+
+For direct mixer access, the same sequence can run as a `PlaylistSource`.
+
 ```crystal
 list = music.playlist || raise "Choose a song with a playlist"
 streams = list.sounds.to_h do |sound|
