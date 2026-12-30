@@ -167,6 +167,33 @@ end
 a `Cue` immediately. Cues play on `Channel` buses (master, music, effects,
 ambience, dialogue). `play` takes a `delay:` in seconds or as a `Time::Span`.
 
+### Profile game audio
+
+Build with `-Dgarnet_profile` and attach the regular game profiler. The
+plugin writes `audio.*` counters into each recorded frame of the
+`.gprof` session. The mixer publishes values alongside the sample clock
+and meters. The World thread records all work since its last collection,
+so several mixer blocks can contribute to a single game frame.
+
+- Compare `render_ms` with `render_frames`. The former measures elapsed
+  mixer render time, including stream reads. A `render_load_pct` of 100
+  means mixing took as long as the audio it produced. This ratio excludes
+  command dispatch and device callbacks. Check `underrun_frames` for actual
+  missing samples on a device. Headless sessions omit that counter.
+- Check `stream_read_ms` and `stream_read_frames` for decoder reads, including
+  read-ahead and reads by streams that ended during this interval. The
+  timings exclude opening and seeking.
+- `voices` counts allocated voices, including `scheduled` ones waiting to
+  start. `streams` and `sources` count streaming and custom-source voices.
+  `clip_bytes` counts the stereo Float32 PCM of each distinct Sound held
+  by clip voices once. `stream_buffer_bytes` counts allocated stream PCM
+  buffers. Both exclude codec internals, custom source storage and caches.
+- Check `skipped` for rejected cues, `errors` for failed cues or output
+  errors, and `deferred_commands` for commands awaiting queue space.
+- `master_peak`, `effects_peak`, `music_peak`, `dialogue_peak` and
+  `ambience_peak` show the higher stereo peak in each latest bus meter
+  (1.0 is full scale). Frames with no new audio omit peaks and load.
+
 ### Distance profiles
 
 Pass a `Falloff` to `Output#play_at`, `SpatialMixer#play`, `SpatialMixer#place`
