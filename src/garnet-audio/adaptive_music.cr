@@ -224,6 +224,7 @@ module Garnet::Audio
     getter fade_frames = 0_u64
     getter accent_frame : UInt64?
     getter accent_voice : Voice?
+    getter? streamed_accent = false
     @prior_state : String?
     @accents = [] of Voice
 
@@ -279,6 +280,7 @@ module Garnet::Audio
       @accents.each { |voice| @mixer.stop(voice, notify: false) if @mixer.active?(voice) }
       @accents.clear
       @accent_voice = nil
+      @streamed_accent = false
       @accent_frame = nil
       @transition_frame = nil
       @fade_frames = 0_u64
@@ -298,7 +300,7 @@ module Garnet::Audio
 
     # Explicit keyword arguments override the corresponding asset settings.
     def transition_to(state_name : String, *, quantize_bars : Int32? = nil,
-                      crossfade_beats : Float64? = nil) : Tuple(UInt64, UInt64)
+                      crossfade_beats : Float64? = nil, accent_stream : MusicStream? = nil) : Tuple(UInt64, UInt64)
       state = @music.states[state_name]? || raise ArgumentError.new("Unknown music state #{state_name}")
       source = source_state
       rule = @music.transition(source, state_name)
@@ -308,7 +310,7 @@ module Garnet::Audio
       raise ArgumentError.new("Fade exceeds the sample clock") if duration > UInt64::MAX - start_at
 
       if @playing
-        schedule_accent(rule.accent, start_at - lead)
+        schedule_accent(rule.accent, start_at - lead, accent_stream)
         @music.stems.each do |stem|
           voice = @voices[stem.name]? || next
           next unless @mixer.active?(voice)
@@ -323,13 +325,31 @@ module Garnet::Audio
       {start_at, duration}
     end
 
-    private def schedule_accent(name, at)
-      sound = name ? (@sounds[name]? || raise ArgumentError.new("Music accent #{name} is not loaded")) : nil
-      if pending? && (prior = @accent_voice) && @mixer.active?(prior)
-        @mixer.stop(prior, notify: false)
+    # A stem can stream while the same recording is preloaded as a pickup.
+    private def accent_source(name, override)
+      unless name
+        raise ArgumentError.new("Transition has no accent to override") if override
+        return
       end
-      @accents.select! { |voice| @mixer.active?(voice) }
-      voice = sound ? @mixer.play(sound, bus: @bus, at: at) : nil
+      override || @sounds[name]? || @streams[name]? || raise ArgumentError.new("Music accent #{name} is not loaded")
+    end
+
+    private def schedule_accent(name, at, override)
+      source = accent_source(name, override)
+      prior = @accent_voice if pending?
+      prior = nil if prior && !@mixer.active?(prior)
+      voice = if source.is_a?(MusicStream)
+                if prior
+                  @mixer.replace_music_stream(prior, source.path, @bus, at)
+                else
+                  @mixer.play_stream(source.path, bus: @bus, at: at)
+                end
+              else
+                @mixer.stop(prior, notify: false) if prior
+                @mixer.play(source, bus: @bus, at: at) if source
+              end
+      @accents.select! { |item| @mixer.active?(item) }
+      @streamed_accent = source.is_a?(MusicStream)
       @accent_frame = voice ? at : nil
       @accent_voice = voice
       @accents << voice if voice

@@ -1,5 +1,5 @@
 require "spec"
-require "../src/garnet-audio"
+require "../src/garnet-audio/plugin"
 
 module MusicTransitionsSpec
   alias A = Garnet::Audio
@@ -182,6 +182,60 @@ module MusicTransitionsSpec
   end
 
   describe A::AdaptiveMusicPlayer do
+    it "plays a streamed pickup once at the right frame independently of its looping stem" do
+      with_stem do |path|
+        music = song(Rule.new("quiet", "loud", "division", 4, 0.0, "linear", "pad.wav", 0.125))
+        disk = A::Mixer.new
+        ram = A::Mixer.new
+        streamed = A::AdaptiveMusicPlayer.new(music, {} of String => A::Sound, disk, streams: {"pad.wav" => A::MusicStream.new(path)})
+        decoded = A::AdaptiveMusicPlayer.new(music, {"pad.wav" => File.open(path) { |io| A::Sound.decode(io) }}, ram)
+        [streamed, decoded].each do |track|
+          track.start(19_u64)
+          track.transition_to("loud").should eq({6019_u64, 0_u64})
+          track.accent_frame.should eq(3019_u64)
+        end
+        disk.voice_count.should eq(2)
+        [100, 2920, 2400, 4001, 6700].each { |count| render(disk, count).should eq(render(ram, count)) }
+        disk.voice_count.should eq(1)
+        disk.drain_events.map(&.voice).should eq([streamed.accent_voice])
+      ensure
+        disk.try(&.close)
+        ram.try(&.close)
+      end
+    end
+
+    it "keeps the queued pickup on an open failure and retargets even at capacity" do
+      with_stem do |path|
+        music = song(Rule.new("quiet", "loud", "beat", accent: "first.wav"),
+          Rule.new("quiet", "end", "beat", accent: "second.wav", lead_beats: 0.5))
+        mixer = A::Mixer.new(max_voices: 2)
+        missing = path + ".missing"
+        streams = {"first.wav" => A::MusicStream.new(path), "second.wav" => A::MusicStream.new(missing)}
+        track = A::AdaptiveMusicPlayer.new(music, {"pad.wav" => clip}, mixer, streams: streams)
+        track.start
+        render(mixer, 1)
+        track.transition_to("loud")
+        prior = track.accent_voice || fail "expected pickup"
+        expect_raises(A::Error, /Could not open audio stream/) { track.transition_to("end") }
+        track.current_state.should eq("loud")
+        track.accent_voice.should eq(prior)
+        track.accent_frame.should eq(24000)
+        mixer.active?(prior).should be_true
+        File.copy(path, missing)
+        track.transition_to("end")
+        mixer.active?(prior).should be_false
+        track.accent_frame.should eq(12000)
+        mixer.voice_count.should eq(2)
+        render(mixer, 12001).last.should be > 0
+        track.stop
+        mixer.voice_count.should eq(0)
+        mixer.drain_events.should be_empty
+      ensure
+        mixer.try(&.close)
+        File.delete?(missing) if missing
+      end
+    end
+
     it "matches preloaded PCM across a delayed start, resampled loop, pickup and fade" do
       with_stem do |path|
         rule = Rule.new("quiet", "loud", "loop", anchor: "pad", fade_beats: 0.1,
@@ -261,6 +315,129 @@ module MusicTransitionsSpec
         player.voices.should be_empty
         mixer.voice_count.should eq(0)
       end
+    end
+  end
+end
+
+module MusicTransitionsSpec
+  describe "Adaptive game cues" do
+    it "queues a detached song and matches direct playback across a pickup and retarget" do
+      with_stem do |path|
+        music = song(Rule.new("quiet", "loud", "beat", accent: "fill.wav"),
+          Rule.new("quiet", "end", "division", 4, 0.0, "linear", "fill.wav", 0.125))
+        clips = {"pad.wav" => clip}
+        streams = {"fill.wav" => A::MusicStream.new(path)}
+        game = A::Headless.new
+        mixer = A::Mixer.new
+        direct = A::AdaptiveMusicPlayer.new(A::AdaptiveMusic.from_json(music.to_json), clips.dup, mixer, streams: streams)
+        direct.start
+        cue = game.output.play_music(music, clips, streams: streams)
+        clips.clear
+        streams.clear
+        music.stems.clear
+        music.states["end"].stem_gains.clear
+        music.transitions.clear
+        game.render(100).should eq(render(mixer, 100))
+        %w[loud end].each do |target|
+          game.output.transition_music(cue, target)
+          direct.transition_to(target)
+        end
+        [3240, 3101, 8000].each { |size| game.render(size).should eq(render(mixer, size)) }
+        game.engine.mixer.voice_count.should eq(1)
+        game.events.should be_empty
+        game.output.stop(cue)
+        game.output.transition_music(cue, "quiet")
+        game.output.stop(cue)
+        game.render(1).first.should eq(0_f32)
+        game.events.should eq([A::CueFinished.new(cue, :stopped)])
+      ensure
+        game.try(&.close)
+        mixer.try(&.close)
+      end
+    end
+
+    it "starts in a chosen state and routes stems and accents through the authored bus" do
+      config = A::MixerConfig.new(buses: [A::BusConfig.new("score", gain: 0.5_f32)])
+      game = A::Headless.new(A::Output.new(mixer_config: config))
+      base = song(Rule.new("loud", "quiet", "now", fade_beats: 0.0, accent: "hit.wav"))
+      music = A::AdaptiveMusic.new(base.bpm, bus: "score", stems: base.stems, states: base.states,
+        initial_state: "quiet", transitions: base.transitions)
+      cue = game.output.play_music(music, {"pad.wav" => clip, "hit.wav" => clip(0.5_f32)}, state: "loud")
+      game.render(5).first.should eq(0.125_f32)
+      game.output.transition_music(cue, "quiet")
+      game.render(1).first.should eq(0.25_f32)
+      game.output.stop(cue)
+      game.render(1)
+      game.engine.mixer.voice_count.should eq(0)
+      game.events.should eq([A::CueFinished.new(cue, :stopped)])
+    ensure
+      game.try(&.close)
+    end
+
+    it "streams a late-bound long pickup and stops only its own voices" do
+      path = File.tempname("music-accent", ".wav")
+      recording = A::Recording.new(24000, 1)
+      recording.append(Slice(Float32).new(61 * 24000, 0.25_f32))
+      recording.write_wav(path, bits: 32)
+      game = A::Headless.new
+      music = song(Rule.new("quiet", "loud", "now", accent: "fill.wav", lead_beats: 1.0))
+      cue = game.output.play_music(music, {"pad.wav" => clip, "fill.wav" => clip(0.75_f32)})
+      game.output.transition_music(cue, "loud", accent_stream: A::MusicStream.new(path))
+      game.output.play(clip(0.125_f32))
+      game.render(10).last.should eq(0.375_f32)
+      {% if flag?(:garnet_profile) %}
+        game.engine.mixer.profile_snapshot.stream_buffer_bytes.should eq(4096 * 8)
+      {% end %}
+      game.output.stop(cue)
+      game.render(1).first.should eq(0.125_f32)
+      game.events.should eq([A::CueFinished.new(cue, :stopped)])
+    ensure
+      game.try(&.close)
+      File.delete?(path) if path
+    end
+
+    it "reports an empty looping stream once and releases its sibling stems" do
+      path = File.tempname("music-empty", ".wav")
+      A::Recording.new(48000, 1).write_wav(path)
+      game = A::Headless.new
+      music = song(Rule.new("*", "*"), extra: A::MusicStem.new("empty", "empty.wav"))
+      cue = game.output.play_music(music, {"pad.wav" => clip}, streams: {"empty.wav" => A::MusicStream.new(path)})
+      game.render(32)
+      events = game.events
+      events.size.should eq(1)
+      completion = events.first.as(A::CueFinished)
+      completion.cue.should eq(cue)
+      completion.kind.failed?.should be_true
+      game.engine.mixer.voice_count.should eq(0)
+      game.output.stop(cue)
+      game.render(1)
+      game.events.should be_empty
+    ensure
+      game.try(&.close)
+      File.delete?(path) if path
+    end
+
+    it "fails a partial start once and leaves a live song running after a rejected change" do
+      game = A::Headless.new
+      clips = {"pad.wav" => clip}
+      missing = A::MusicStream.new(File.tempname("absent-accent"))
+      broken = song(Rule.new("*", "*"), extra: A::MusicStem.new("lost", "missing.wav"))
+      failed = game.output.play_music(broken, clips, streams: {"missing.wav" => missing})
+      music = song(Rule.new("loud", "quiet", "now", accent: "missing.wav"))
+      cue = game.output.play_music(music, clips, streams: {"missing.wav" => missing}, state: "loud")
+      game.output.transition_music(cue, "quiet")
+      game.render(4).last.should eq(0.25_f32)
+      game.engine.mixer.voice_count.should eq(1)
+      events = game.events
+      events.size.should eq(2)
+      events.first.as(A::CueFinished).cue.should eq(failed)
+      events.first.as(A::CueFinished).kind.failed?.should be_true
+      events.last.as(A::OutputError).message.should contain("Could not open audio stream")
+      game.output.transition_music(cue, "end", quantize_bars: 0, crossfade_beats: 0.0)
+      game.render(1).first.should eq(0.125_f32)
+      game.events.should be_empty
+    ensure
+      game.try(&.close)
     end
   end
 end

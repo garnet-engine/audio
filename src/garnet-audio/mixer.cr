@@ -907,6 +907,21 @@ module Garnet::Audio
       end
     end
 
+    # :nodoc:
+    # A pending music pickup owns one slot. Prepare its replacement before
+    # releasing it so a decoder error leaves the original schedule intact.
+    def replace_music_stream(prior : Voice, path : String, bus : Bus, at : UInt64) : Voice
+      playback(prior)
+      check_bus(bus)
+      start_frame, pending_clock = resolve_start_time(at, StartTime.immediate)
+      stream = Streaming.new(path, sample_rate, bus.index, start_frame, 1_f32, 0_f32,
+        false, 4096, pending_clock)
+      stop(prior, notify: false)
+      voice = reserve_voice
+      @voices[voice] = stream
+      voice
+    end
+
     # Streams encoded audio (WAV, FLAC, or MP3) directly from any Crystal `IO` via `Kino::Audio::Decoder`.
     def play_stream(io : IO, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
                     at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096, region : StreamRegion? = nil,

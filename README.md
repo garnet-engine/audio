@@ -492,15 +492,17 @@ Other destinations use a one-beat linear fade at the next beat.
 ]
 ```
 
-Key sounds by their authored paths. Keep short sounds and one-shot accents
-in the sound table. For long stems, supply a separate `streams` table.
-Each stem opens its own decoder, even when two stems use the same recording.
-If a recording is also an accent, supply it in both tables.
+Key sounds by their authored paths. Stems and one-shot accents can use
+either decoded clips or streams. Each streamed voice opens its own decoder.
+If both tables contain the same path, the stem streams and the accent uses
+the decoded clip. This lets a short pickup start without a file open.
 
 ```crystal
 streams = {} of String => Garnet::Audio::MusicStream
 anchors = music.loop_sounds
-music.stems.map(&.sound).uniq.each do |name|
+names = music.stems.map(&.sound) + music.transitions.compact_map(&.accent)
+names.uniq!.each do |name|
+  next if clips.has_key?(name)
   path = paths.fetch(name) { raise "Missing music asset #{name}" }
   streams[name] = if anchors.includes?(name)
                     Garnet::Audio::MusicStream.measure(path, mixer.sample_rate)
@@ -508,14 +510,15 @@ music.stems.map(&.sound).uniq.each do |name|
                     Garnet::Audio::MusicStream.new(path)
                   end
 end
-player = Garnet::Audio::AdaptiveMusicPlayer.new(music, accents, mixer, streams: streams)
+player = Garnet::Audio::AdaptiveMusicPlayer.new(music, clips, mixer, streams: streams)
 player.start
 ```
 
-Prepare the table during loading. `measure` reads a loop anchor in blocks
+Here `clips` contains the short sounds loaded in advance and `paths` maps
+the other names to files. Prepare the table during loading. `measure` reads a loop anchor in blocks
 to count its exact frames after resampling. It yields the running count
 to an optional block for cancellation or progress. Repeat the measurement
-if the recording or mixer rate changes. Other stems need no scan.
+if the recording or mixer rate changes. Other stems and accents need no scan.
 Playback uses the same decoder buffers and seek behavior as `play_stream`.
 
 Call `player.transition_to("combat")`
@@ -537,6 +540,39 @@ frames. Continue draining mixer completion events for one-shot accents.
   `current_state` is the requested destination. Retargeting before the
   boundary replaces the pending fade and stops its pickup. An in-progress
   fade continues up to the next change. `stop` releases stems and accents.
+
+To resolve an accent only when its rule is selected, pass
+`accent_stream: Garnet::Audio::MusicStream.new(path)` to `transition_to`.
+This overrides the pickup for that change only. If opening a replacement
+fails, the previous pickup and transition stay scheduled. A successful
+replacement reuses the slot, even at the voice limit.
+
+### Drive adaptive music from the game
+
+With `garnet-audio/plugin`, queue a whole song through the world's
+`Audio::Output`. Prepare loop anchors at `output.sample_rate` and pass
+the same lookup tables as above.
+
+```crystal
+cue = output.play_music(music, clips, streams: streams, state: "explore")
+# When combat starts, use the authored rule and grid.
+output.transition_music(cue, "combat")
+# To return immediately with a one-beat fade, override the timing.
+output.transition_music(cue, "explore", quantize_bars: 0, crossfade_beats: 1.0)
+# When leaving the level, release every stem and pickup in this cue.
+output.stop(cue)
+```
+
+Issue the changes as gameplay events occur. Commands run in order on the
+mixer owner. Two requests before a boundary retarget the pending change.
+The cue takes a copy of the authored states and source lookups when queued.
+It uses the authored mixer bus, then the matching built-in channel, then
+master. Use mixer controls for level changes across the song.
+
+Stopping emits one `CueFinished` with `Stopped`. A failed start or lost
+stem releases the other voices and reports `Failed`. A rejected transition
+or a pickup decoder error reports `OutputError` while the stems continue.
+The game output drains individual pickup completions internally.
 
 ### Sequence independent recordings
 
