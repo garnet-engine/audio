@@ -45,9 +45,9 @@ module Garnet::Audio
     # Command payloads. Plain values, so queuing one doesn't allocate.
     module Op
       record Play, cue : Cue, sound : Sound, channel : Channel, gain : Float32, pitch : Float32, pan : Float32,
-        loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0
+        loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0, priority : Int32? = nil
       record PlayAt, cue : Cue, sound : Sound, channel : Channel, position : Position, range : Float64,
-        gain : Float32, pitch : Float32, delay : Float64, voice_limit : Int32, looping : Bool, falloff : Falloff
+        gain : Float32, pitch : Float32, delay : Float64, voice_limit : Int32, looping : Bool, falloff : Falloff, priority : Int32? = nil
       record Place, cue : Cue, position : Position, range : Float64, gain : Float32, falloff : Falloff?
       record Listeners, count : Int32
       record ListenerAt, listener : Listener
@@ -111,13 +111,13 @@ module Garnet::Audio
     # *delay* (seconds or a `Time::Span`) starts it that much later on the
     # mixer's sample clock, counted from when the mixer receives the command.
     def play(sound : Sound, channel : Channel = Channel::Effects, *, gain raw_gain : Number = 1_f32, pitch raw_pitch : Number = 1_f32,
-             pan raw_pan : Number = 0_f32, loop_frames : Tuple(Int32, Int32)? = nil, delay : Time::Span | Number = 0) : Cue
+             pan raw_pan : Number = 0_f32, loop_frames : Tuple(Int32, Int32)? = nil, delay : Time::Span | Number = 0, priority : Int32? = nil) : Cue
       gain, pitch, pan = raw_gain.to_f32, raw_pitch.to_f32, raw_pan.to_f32
       check_gain(gain)
       check_pan(pan)
       check_pitch(pitch)
       cue = next_cue
-      @pending << Op::Play.new(cue, sound, channel, gain, pitch, pan, loop_frames, seconds(delay))
+      @pending << Op::Play.new(cue, sound, channel, gain, pitch, pan, loop_frames, seconds(delay), priority)
       cue
     end
 
@@ -136,14 +136,14 @@ module Garnet::Audio
     # re-places it. Move the source itself with `#place`.
     def play_at(sound : Sound, position : Position | Garnet::Math::Vec3, channel : Channel = Channel::Effects, *,
                 range : Number = 18.0, gain raw_gain : Number = 1_f32, pitch raw_pitch : Number = 1_f32,
-                delay : Time::Span | Number = 0, voice_limit : Int32? = nil, loop : Bool = false, falloff : Falloff = Falloff.new) : Cue
+                delay : Time::Span | Number = 0, voice_limit : Int32? = nil, loop : Bool = false, falloff : Falloff = Falloff.new, priority : Int32? = nil) : Cue
       gain, pitch, range, position = raw_gain.to_f32, raw_pitch.to_f32, range.to_f64, Position.from(position)
       check_gain(gain)
       check_pitch(pitch)
       check_place(position, range)
       raise ArgumentError.new("Audio voice limit must be positive") if voice_limit && voice_limit < 1
       cue = next_cue
-      @pending << Op::PlayAt.new(cue, sound, channel, position, range, gain, pitch, seconds(delay), voice_limit || Int32::MAX, loop, falloff)
+      @pending << Op::PlayAt.new(cue, sound, channel, position, range, gain, pitch, seconds(delay), voice_limit || Int32::MAX, loop, falloff, priority)
       cue
     end
 
@@ -460,8 +460,8 @@ module Garnet::Audio
 
     # :nodoc:
     def play_cue(cue : Cue, sound : Sound, channel : Channel, gain : Float32, pitch : Float32, pan : Float32,
-                 loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0) : Nil
-      track(cue) { @mixer.play(sound, bus(channel), gain, pitch, pan, at: start(delay), loop_frames: loop_frames) }
+                 loop_frames : Tuple(Int32, Int32)?, delay : Float64 = 0.0, priority : Int32? = nil) : Nil
+      track(cue) { @mixer.play(sound, bus(channel), gain, pitch, pan, at: start(delay), loop_frames: loop_frames, priority: priority) }
     end
 
     # :nodoc:
@@ -532,7 +532,7 @@ module Garnet::Audio
     def apply(command : Output::Command) : Nil
       case command
       in Output::Op::Play
-        play_cue(command.cue, command.sound, command.channel, command.gain, command.pitch, command.pan, command.loop_frames, command.delay)
+        play_cue(command.cue, command.sound, command.channel, command.gain, command.pitch, command.pan, command.loop_frames, command.delay, command.priority)
       in Output::Op::PlayAt     then play_at(command)
       in Output::Op::Place      then place(command)
       in Output::Op::Listeners  then expect_listeners(command.count)
@@ -610,7 +610,7 @@ module Garnet::Audio
       loop_frames = command.looping ? {0, command.sound.frames} : nil
       track(cue) do
         @mixer.play(command.sound, bus(command.channel), command.gain * level, command.pitch, pan,
-          at: start(command.delay), loop_frames: loop_frames)
+          at: start(command.delay), loop_frames: loop_frames, priority: command.priority)
       end
       @placements[cue.id] = Placement.new(command.position, command.range, command.gain, command.falloff) if @voices.has_key?(cue.id)
     end
@@ -888,6 +888,7 @@ module Garnet::Audio
           underruns, @previous_underruns = @previous_underruns, @stats.try(&.underrun_frames) || 0_u64
           return unless recorder && !recorder.closed?
           recorder.count("audio.voices", @profile.voices.to_f64)
+          recorder.count("audio.virtual_clips", @profile.virtual_clips.to_f64)
           recorder.count("audio.scheduled", @profile.scheduled.to_f64)
           recorder.count("audio.streams", @profile.streams.to_f64)
           recorder.count("audio.sources", @profile.sources.to_f64)

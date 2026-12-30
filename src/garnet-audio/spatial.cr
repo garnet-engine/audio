@@ -203,7 +203,7 @@ module Garnet::Audio
              gain : Number = 1_f32, pitch : Number = 1_f32, at : UInt64 = @mixer.sample_clock,
              velocity : PositionLike? = nil,
              listener_velocity : PositionLike? = nil,
-             doppler : Number = 0.0, occlusion : Number? = nil, falloff : Falloff = Falloff.new) : Voice?
+             doppler : Number = 0.0, occlusion : Number? = nil, falloff : Falloff = Falloff.new, priority : Int32? = nil) : Voice?
       gain = gain.to_f32
       attenuation, pan = mix_at(position, range, falloff)
       return if attenuation.zero? || !@mixer.voice_available?
@@ -213,7 +213,7 @@ module Garnet::Audio
         lis_vel = listener_velocity || Position.new(0.0, 0.0, 0.0)
         effective_pitch = (effective_pitch * Audio.doppler_pitch(listener.position, lis_vel, position, src_vel, factor: doppler.to_f64)).clamp(0.05_f32, 8_f32)
       end
-      voice = @mixer.play(sound, bus: bus, gain: gain * attenuation, pitch: effective_pitch, pan: pan, at: at)
+      voice = @mixer.play(sound, bus: bus, gain: gain * attenuation, pitch: effective_pitch, pan: pan, at: at, priority: priority)
       if occ = occlusion
         @mixer.occlusion(voice, occ)
       end

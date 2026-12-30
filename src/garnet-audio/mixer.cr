@@ -75,6 +75,8 @@ module Garnet::Audio
 
     private class Group
       getter parent : Int32
+      property clip_priority : Int32
+      property clip_weight = 1_f32
       getter gain_param : Parameter
       getter effects = [] of Effect
       getter sends = [] of SendRoute
@@ -91,7 +93,7 @@ module Garnet::Audio
       property meter : BusMeter = BusMeter.new
       property buffer : Slice(Float32) = Slice(Float32).empty
 
-      def initialize(@parent : Int32, gain : Float32)
+      def initialize(@parent : Int32, gain : Float32, @clip_priority : Int32 = 0)
         @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
       end
 
@@ -138,6 +140,16 @@ module Garnet::Audio
       include Occlusion
       getter sound : Sound, bus : Int32
       getter? notify : Bool
+      getter priority : Int32?
+      getter? virtual = false
+
+      def virtual=(value : Bool)
+        if value && !@virtual
+          @occ_l = @occ_r = 0_f32
+        end
+        @virtual = value
+      end
+
       getter loop_frames : Tuple(Int32, Int32)?
       getter gain_param : Parameter
       getter pitch_param : Parameter
@@ -150,7 +162,7 @@ module Garnet::Audio
 
       def initialize(@sound : Sound, @bus : Int32, @start : UInt64, gain : Float32,
                      pitch : Float32, pan : Float32, @loop_frames : Tuple(Int32, Int32)?,
-                     @pending_clock : ClockTime? = nil, @notify : Bool = true)
+                     @pending_clock : ClockTime? = nil, @notify : Bool = true, @priority : Int32? = nil)
         @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
         @pitch_param = Parameter.new(pitch.to_f64, min: 0.001, max: 64.0)
         @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
@@ -574,21 +586,22 @@ module Garnet::Audio
 
     DEFAULT_MAX_VOICES = 128
 
-    def initialize(@sample_rate = SAMPLE_RATE, @max_voices : Int32 = DEFAULT_MAX_VOICES)
+    def initialize(@sample_rate = SAMPLE_RATE, @max_voices : Int32 = DEFAULT_MAX_VOICES, *, max_real_clips : Int32? = nil)
       Audio.check_rate(sample_rate)
       raise ArgumentError.new("Audio mixer requires a positive voice limit") unless @max_voices > 0
+      self.max_real_clips = max_real_clips if max_real_clips
     end
 
     def master : Bus
       Bus.new(@id, 0)
     end
 
-    def bus(parent : Bus = master, gain : Number = 1_f32) : Bus
+    def bus(parent : Bus = master, gain : Number = 1_f32, *, clip_priority : Int32 = 0) : Bus
       gain = gain.to_f32
       check_owner
       check_bus(parent)
       check_gain(gain)
-      @buses << Group.new(parent.index, gain)
+      @buses << Group.new(parent.index, gain, clip_priority)
       rebuild_bus_order
       Bus.new(@id, @buses.size - 1)
     end
@@ -800,7 +813,7 @@ module Garnet::Audio
     def play(sound : Sound, bus : Bus = master, gain : Number = 1_f32, pitch : Number = 1_f32,
              pan : Number = 0_f32, at : UInt64 = sample_clock,
              loop_frames : Tuple(Int32, Int32)? = nil,
-             start_time : StartTime = StartTime.immediate, *, notify : Bool = true) : Voice
+             start_time : StartTime = StartTime.immediate, *, notify : Bool = true, priority : Int32? = nil) : Voice
       gain_f, pitch_f, pan_f = gain.to_f32, pitch.to_f32, pan.to_f32
       check_owner
       check_bus(bus)
@@ -812,7 +825,7 @@ module Garnet::Audio
         raise ArgumentError.new("Loop points must enclose a nonempty range within the sound")
       end
       voice = reserve_voice
-      @voices[voice] = Playback.new(sound, bus.index, start_frame, gain_f, pitch_f, pan_f, loop_frames, pending_clock, notify)
+      @voices[voice] = Playback.new(sound, bus.index, start_frame, gain_f, pitch_f, pan_f, loop_frames, pending_clock, notify, priority)
       voice
     end
 
@@ -1158,7 +1171,7 @@ module Garnet::Audio
       record ProfileSnapshot, voices : Int32 = 0, scheduled : Int32 = 0,
         streams : Int32 = 0, sources : Int32 = 0, clip_bytes : Int64 = 0_i64,
         stream_buffer_bytes : Int64 = 0_i64, render_time : Time::Span = Time::Span.zero,
-        read_time : Time::Span = Time::Span.zero, read_frames : Int64 = 0_i64
+        read_time : Time::Span = Time::Span.zero, read_frames : Int64 = 0_i64, virtual_clips : Int32 = 0
 
       @render_time = Time::Span.zero
       @stream_read_time = Time::Span.zero
@@ -1167,13 +1180,14 @@ module Garnet::Audio
 
       def profile_snapshot : ProfileSnapshot
         check_owner
-        scheduled = streams = sources = 0
+        scheduled = streams = sources = virtual_clips = 0
         clip_bytes = buffer_bytes = 0_i64
         @profile_clips.clear
         @voices.each_value do |state|
           scheduled += 1 if state.pending_clock || state.start > @sample_clock
           case state
           in Playback
+            virtual_clips += 1 if state.virtual?
             if @profile_clips.add?(state.sound.object_id)
               clip_bytes += state.sound.frames.to_i64 * 2 * sizeof(Float32)
             end
@@ -1185,7 +1199,7 @@ module Garnet::Audio
           end
         end
         ProfileSnapshot.new(@voices.size, scheduled, streams, sources, clip_bytes,
-          buffer_bytes, @render_time, @stream_read_time, @stream_read_frames)
+          buffer_bytes, @render_time, @stream_read_time, @stream_read_frames, virtual_clips)
       end
     {% end %}
 
@@ -1251,19 +1265,32 @@ module Garnet::Audio
     end
 
     private def render_voices(bus_slices : Array(Slice(Float32)), frames : Int32, finish : UInt64) : Nil
+      budget = @clip_budget
+      budget.try(&.prepare(frames, @bus_order, @buses))
       @voices.each do |voice, state|
         if offset = resolve_voice_offset(state, frames, finish)
           advance_voice_params_silent(state, offset) if offset > 0
-          if ended = mix(state, bus_slices[state.bus], offset, frames)
-            error = voice_error(state)
-            kind = error ? CompletionKind::Failed : CompletionKind::Finished
-            @finished << Completion.new(voice, kind, @sample_clock + ended.to_u64, error)
+          if budget && state.is_a?(Playback)
+            budget.add(voice, state, offset, @buses[state.bus])
           else
-            settle_voice_params(state, finish)
+            render_voice(voice, state, bus_slices[state.bus], offset, frames, finish)
           end
         else
           advance_voice_params_silent(state, frames)
         end
+      end
+      budget.try &.each do |voice, clip, offset|
+        render_voice(voice, clip, bus_slices[clip.bus], offset, frames, finish)
+      end
+    end
+
+    private def render_voice(voice, state, buffer, offset, frames, finish)
+      if ended = mix(state, buffer, offset, frames)
+        error = voice_error(state)
+        kind = error ? CompletionKind::Failed : CompletionKind::Finished
+        @finished << Completion.new(voice, kind, @sample_clock + ended.to_u64, error)
+      else
+        settle_voice_params(state, finish)
       end
     end
 
@@ -1365,6 +1392,9 @@ module Garnet::Audio
     end
 
     private def mix(state : Playback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
+      budget = @clip_budget
+      routed = !budget || @buses[state.bus].clip_weight > 0
+      return skip_clip(state, offset, frames) if budget && skip_clip?(state, budget, frames, routed)
       phase = state.phase
       limit = state.limit
       end_phase = limit.to_f64 * @sample_rate
@@ -1376,10 +1406,15 @@ module Garnet::Audio
         current_pan = state.pan_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         current_pitch = state.pitch_param.sample(offset, frame_clock, @clocks, @modulators)
         current_occ = state.occlusion_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
-        left = current_gain * (1_f32 - {current_pan, 0_f32}.max)
-        right = current_gain * (1_f32 + {current_pan, 0_f32}.min)
-        cursor = phase / @sample_rate
-        write_sound_sample(state, cursor, limit, loop_frames, output, offset, left, right, current_occ)
+        if budget && !(routed && budget.claim(offset, current_gain))
+          state.virtual = true
+        else
+          state.virtual = false if budget
+          left = current_gain * (1_f32 - {current_pan, 0_f32}.max)
+          right = current_gain * (1_f32 + {current_pan, 0_f32}.min)
+          cursor = phase / @sample_rate
+          write_sound_sample(state, cursor, limit, loop_frames, output, offset, left, right, current_occ)
+        end
         offset += 1
         phase += current_pitch * source_rate
         if phase >= end_phase

@@ -209,6 +209,31 @@ keeps the original entity handle and label until completion. Pass
 `transient: true` to override the owner for one frame. The audio worker
 shares only numeric readings with the World thread.
 
+### Limit audible clips
+
+The mixer normally renders every admitted voice. Set `max_real_clips` in a
+mixer file to bound the number of PCM clips mixed at once. For example, this
+reserves no slots in advance, but gives dialogue first choice during a burst.
+
+```json
+{"version":1,"max_real_clips":16,"buses":[{"name":"dialogue","clip_priority":10},{"name":"sfx"}]}
+```
+
+Priorities default to zero. A higher number wins. Pass `priority:` to
+`play` or `play_at` to override the bus for a cue. Ties use the current
+voice gain times the strongest path to master, then the oldest voice. This
+estimate includes sends and treats automated faders as open. It does not
+measure decoded samples or insert output. Ranking happens at each render
+segment. Starts, zero voice gain and completions can free slots within it.
+
+Virtual clips skip sample mixing while their playhead, loops, automation and
+completion times advance. They retain their PCM and still count against the
+hard `max_voices` admission limit. Streams and procedural sources run outside
+the clip budget. To change the policy on the mixer owner thread, use
+`mixer.clip_priority(bus, 10)` or `mixer.max_real_clips = 16`. Set the latter
+to `nil` to disable it. Inspect `mixer.virtual?(voice)` on active handles,
+`mixer.virtual_voice_count` or the Profiler’s `audio.virtual_clips` gauge.
+
 ### Distance profiles
 
 Pass a `Falloff` to `Output#play_at`, `SpatialMixer#play`, `SpatialMixer#place`

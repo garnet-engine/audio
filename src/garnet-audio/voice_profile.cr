@@ -22,7 +22,13 @@ module Garnet::Audio
                in Streaming      then Profile::AudioVoiceKind::Stream
                in SourcePlayback then Profile::AudioVoiceKind::Source
                end
-        status = state.pending_clock || state.start > @sample_clock ? Profile::AudioVoiceState::Scheduled : Profile::AudioVoiceState::Playing
+        status = if state.pending_clock || state.start > @sample_clock
+                   Profile::AudioVoiceState::Scheduled
+                 elsif state.is_a?(Playback) && state.virtual?
+                   Profile::AudioVoiceState::Virtual
+                 else
+                   Profile::AudioVoiceState::Playing
+                 end
         into << VoiceReading.new(voice, cues[voice]?, status, kind, state.bus, state.gain_param.value.to_f32, state.pan_param.value.to_f32)
       end
     end
