@@ -755,7 +755,8 @@ output.stop(cue)
 Parameters use the node ID as their stable key. Each play gets its own
 oscillators, filter history, seeded noise and parameter ramps. A ramp lasts
 the specified number of mixer frames, so 2,400 frames take 50 ms at 48 kHz.
-Duration is in seconds, up to 600. Zero sustains until stopped. The output
+Duration is in seconds, up to 600. Zero sustains until stopped or the
+outer Output receives a `finish` event. The output
 routes to the named mixer bus, defaulting to `sfx`.
 
 For clip nodes, map each authored clip path to a decoded `Sound` in the
@@ -831,10 +832,43 @@ replaces the destination's fixed input value. A minimal playable file is
 ```
 
 `PatchOp#pins` describes each node's defaults, ranges and connectable inputs.
+`PatchOp#output_ports` maps each output name to its signal or trigger type.
 A patch has one output and at most 128 nodes. Loading rejects cycles, duplicate
 input drivers, invalid ports and invalid settings even in disconnected branches.
 To render offline use `Headless` or pass a fresh `PatchSource` to
 `Mixer#play_source` for each voice.
+
+#### Chain clips on playback events
+
+Connect one clip's `finished` port to the next clip's `trigger` to make
+a gapless handoff. Route both audio outputs through Add. Connect the last
+clip's `finished` to the root Output's `finish` to release the voice and
+receive one normal cue completion. For example, these edges play an intro
+and a tail in sequence.
+
+```json
+[
+  {"from":["intro","out"],"to":["sum","a"]},
+  {"from":["intro","finished"],"to":["tail","trigger"]},
+  {"from":["tail","out"],"to":["sum","b"]},
+  {"from":["sum","out"],"to":["output","signal"]},
+  {"from":["tail","finished"],"to":["output","finish"]}
+]
+```
+
+- `finished` fires once on the first frame past a non-looping clip.
+  Playback speed, resampling and retriggers determine the actual boundary.
+- `looped` fires on the first frame of each wrap, at most once per mixer
+  frame. Use it to layer a hit on a repeating bed.
+- A hit on `stop` silences a playing clip immediately and fires `stopped`.
+  Stopping a silent clip does nothing. Stop wins over a simultaneous start.
+  A new trigger restarts playback and supersedes a pending end or wrap.
+
+The same rules apply to PCM and streamed clips. The voice ends before
+emitting the frame that receives `finish`. A positive duration still caps
+playback. Only the root Output controls the voice lifetime. To inspect
+events use `PatchSource#trigger_state` with keys such as `intro.finished`
+or `instrument.bed.looped` for a clip inside a subpatch.
 
 #### Reuse a patch as a node
 
