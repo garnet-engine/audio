@@ -1,6 +1,7 @@
 require "json"
 require "./mixer"
 require "./music_transition"
+require "./music_playlist"
 
 module Garnet::Audio
   # One synchronized looping stem inside an `AdaptiveMusic` track (`garnet-adaptive-music-v1`).
@@ -58,13 +59,14 @@ module Garnet::Audio
     getter stems : Array(MusicStem)
     getter states : Hash(String, MusicState)
     getter initial_state : String
+    getter playlist : MusicPlaylist?
     getter transitions : Array(MusicTransition)
 
     def initialize(@bpm : Float64, @beats_per_bar : Int32 = 4, @bus : String = "music",
                    @stems : Array(MusicStem) = [] of MusicStem,
                    @states : Hash(String, MusicState) = {} of String => MusicState,
                    @initial_state : String = "default",
-                   @transitions : Array(MusicTransition) = [] of MusicTransition)
+                   @transitions : Array(MusicTransition) = [] of MusicTransition, @playlist : MusicPlaylist? = nil)
       raise ArgumentError.new("BPM must be > 0") unless @bpm.finite? && @bpm > 0.0
       raise ArgumentError.new("beats_per_bar must be > 0") unless @beats_per_bar > 0
       raise ArgumentError.new("AdaptiveMusic requires at least one stem") if @stems.empty?
@@ -114,7 +116,7 @@ module Garnet::Audio
     def to_json_any : JSON::Any
       raw_states = {} of String => JSON::Any
       @states.each { |name, state| raw_states[name] = state.to_json_any }
-      JSON::Any.new({
+      data = JSON::Any.new({
         "version"       => JSON::Any.new(VERSION.to_i64),
         "format"        => JSON::Any.new(FORMAT),
         "bpm"           => JSON::Any.new(@bpm),
@@ -125,6 +127,8 @@ module Garnet::Audio
         "initial_state" => JSON::Any.new(@initial_state),
         "transitions"   => JSON::Any.new(@transitions.map(&.to_json_any)),
       })
+      @playlist.try { |list| data.as_h["playlist"] = list.to_json_any }
+      data
     end
 
     def to_json : String
@@ -146,7 +150,8 @@ module Garnet::Audio
         items = raw.as_a? || raise ArgumentError.new("Music transitions must be an array")
         rules = items.map { |item| MusicTransition.from_json_any(item) }
       end
-      new(bpm, bpb, bus, stems, states, initial, rules)
+      playlist = obj["playlist"]?.try { |item| MusicPlaylist.from_json_any(item) }
+      new(bpm, bpb, bus, stems, states, initial, rules, playlist)
     end
 
     private def self.validate_header(obj : Hash(String, JSON::Any)) : Nil
