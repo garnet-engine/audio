@@ -306,6 +306,15 @@ module Garnet::Audio
         @decoder.try(&.current_frame) == region.limit
       end
 
+      {% if flag?(:garnet_profile) %}
+        getter read_frames = 0_i64
+        getter read_time = Time::Span.zero
+
+        def buffer_bytes : Int64
+          @buffer.size.to_i64 * sizeof(Float32)
+        end
+      {% end %}
+
       private def refill : Bool
         fill
         return true if @count > 0
@@ -357,7 +366,14 @@ module Garnet::Audio
         if region = @region
           frames = {frames, region.limit - dec.current_frame}.min.to_i
         end
+        {% if flag?(:garnet_profile) %}
+          started = Time.instant
+        {% end %}
         @count = frames > 0 ? dec.read(@buffer[0, frames * 2]) : 0
+        {% if flag?(:garnet_profile) %}
+          @read_time += Time.instant - started
+          @read_frames += @count
+        {% end %}
         @cursor = 0
       rescue ex : Kino::Audio::Error | IO::Error
         raise Error.new("Could not read audio stream: #{ex.message}")
@@ -1134,10 +1150,50 @@ module Garnet::Audio
       @patterns.insert(index, run)
     end
 
+    {% if flag?(:garnet_profile) %}
+      # Value-only gauges and cumulative work. The plugin samples these on
+      # the owner thread, then differences totals once per world frame.
+      record ProfileSnapshot, voices : Int32 = 0, scheduled : Int32 = 0,
+        streams : Int32 = 0, sources : Int32 = 0, clip_bytes : Int64 = 0_i64,
+        stream_buffer_bytes : Int64 = 0_i64, render_time : Time::Span = Time::Span.zero,
+        read_time : Time::Span = Time::Span.zero, read_frames : Int64 = 0_i64
+
+      @render_time = Time::Span.zero
+      @stream_read_time = Time::Span.zero
+      @stream_read_frames = 0_i64
+      @profile_clips = Set(UInt64).new
+
+      def profile_snapshot : ProfileSnapshot
+        check_owner
+        scheduled = streams = sources = 0
+        clip_bytes = buffer_bytes = 0_i64
+        @profile_clips.clear
+        @voices.each_value do |state|
+          scheduled += 1 if state.pending_clock || state.start > @sample_clock
+          case state
+          in Playback
+            if @profile_clips.add?(state.sound.object_id)
+              clip_bytes += state.sound.frames.to_i64 * 2 * sizeof(Float32)
+            end
+          in Streaming
+            streams += 1
+            buffer_bytes += state.buffer_bytes
+          in SourcePlayback
+            sources += 1
+          end
+        end
+        ProfileSnapshot.new(@voices.size, scheduled, streams, sources, clip_bytes,
+          buffer_bytes, @render_time, @stream_read_time, @stream_read_frames)
+      end
+    {% end %}
+
     # Fill a caller-owned interleaved stereo block and advance the sample clock.
     def render(output : Slice(Float32)) : Nil
       check_owner
       raise ArgumentError.new("Stereo buffer requires an even number of samples") unless output.size.even?
+      {% if flag?(:garnet_profile) %}
+        started = Time.instant
+      {% end %}
       rendered = 0
       while run = @patterns.first?
         frames = run.next_frame - @sample_clock
@@ -1153,6 +1209,9 @@ module Garnet::Audio
         enqueue_pattern(run) if run.repeating?
       end
       render_segment(output, rendered)
+      {% if flag?(:garnet_profile) %}
+        @render_time += Time.instant - started
+      {% end %}
     end
 
     private def render_segment(output, rendered)
@@ -1354,7 +1413,17 @@ module Garnet::Audio
     end
 
     private def mix(state : Streaming, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      state.mix(output, offset, frames, @sample_clock, @clocks, @modulators)
+      {% if flag?(:garnet_profile) %}
+        before_time = state.read_time
+        before_frames = state.read_frames
+      {% end %}
+      ended = state.mix(output, offset, frames, @sample_clock, @clocks, @modulators)
+      {% if flag?(:garnet_profile) %}
+        # Capture reads before completed voices are removed from the mixer.
+        @stream_read_time += state.read_time - before_time
+        @stream_read_frames += state.read_frames - before_frames
+      {% end %}
+      ended
     end
 
     private def mix(state : SourcePlayback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?

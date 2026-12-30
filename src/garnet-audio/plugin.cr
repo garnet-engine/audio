@@ -841,6 +841,9 @@ module Garnet::Audio
           in OutputError then w.emit(event)
           end
         end
+        {% if flag?(:garnet_profile) %}
+          backend.record_profile(w.resource?(Profile::Recorder), @events, @commands.size, @sample_rate)
+        {% end %}
         @events.clear
         @output.report(backend.stats, backend.sample_clock, backend.device_running?, backend.channel_meters)
       end
@@ -860,6 +863,53 @@ module Garnet::Audio
       getter channel_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
       @suspended = false
       @interrupted = false
+
+      {% if flag?(:garnet_profile) %}
+        @profile = Mixer::ProfileSnapshot.new
+        @previous = Mixer::ProfileSnapshot.new
+        @previous_clock = 0_u64
+        @previous_underruns = 0_u64
+
+        # Only the world thread touches the recorder. Track the baseline
+        # even between sessions, including when the backend is replaced.
+        def record_profile(recorder : Profile::Recorder?, events, deferred : Int32, rate : Int32) : Nil
+          previous, @previous = @previous, @profile
+          clock, @previous_clock = @previous_clock, @sample_clock
+          underruns, @previous_underruns = @previous_underruns, @stats.try(&.underrun_frames) || 0_u64
+          return unless recorder && !recorder.closed?
+          recorder.count("audio.voices", @profile.voices.to_f64)
+          recorder.count("audio.scheduled", @profile.scheduled.to_f64)
+          recorder.count("audio.streams", @profile.streams.to_f64)
+          recorder.count("audio.sources", @profile.sources.to_f64)
+          recorder.count("audio.clip_bytes", @profile.clip_bytes.to_f64)
+          recorder.count("audio.stream_buffer_bytes", @profile.stream_buffer_bytes.to_f64)
+          elapsed = @profile.render_time - previous.render_time
+          frames = @sample_clock - clock
+          recorder.count("audio.render_ms", elapsed.total_milliseconds)
+          recorder.count("audio.render_frames", frames.to_f64)
+          if frames > 0
+            recorder.count("audio.render_load_pct", elapsed.total_seconds * rate * 100 / frames)
+            record_peak(recorder, "audio.master_peak", Channel::Master)
+            record_peak(recorder, "audio.music_peak", Channel::Music)
+            record_peak(recorder, "audio.effects_peak", Channel::Effects)
+            record_peak(recorder, "audio.ambience_peak", Channel::Ambience)
+            record_peak(recorder, "audio.dialogue_peak", Channel::Dialogue)
+          end
+          recorder.count("audio.stream_read_ms", (@profile.read_time - previous.read_time).total_milliseconds)
+          recorder.count("audio.stream_read_frames", (@profile.read_frames - previous.read_frames).to_f64)
+          recorder.count("audio.deferred_commands", deferred.to_f64)
+          recorder.count("audio.skipped", events.count { |event| event.is_a?(CueFinished) && event.kind.skipped? }.to_f64)
+          recorder.count("audio.errors", events.count { |event| event.is_a?(OutputError) || event.kind.failed? }.to_f64)
+          if @stats
+            recorder.count("audio.underrun_frames", (@previous_underruns - underruns).to_f64)
+          end
+        end
+
+        private def record_peak(recorder, name, channel)
+          meter = @channel_meters[channel.value]
+          recorder.count(name, {meter.peak_left, meter.peak_right}.max.to_f64)
+        end
+      {% end %}
 
       def host(event : HostEvent) : Nil
         return close if event.close?
@@ -920,6 +970,9 @@ module Garnet::Audio
           @remainder -= frames
         end
         headless.advance(commands, {frames, 0}.max)
+        {% if flag?(:garnet_profile) %}
+          @profile = headless.engine.mixer.profile_snapshot
+        {% end %}
         @sample_clock = headless.engine.mixer.sample_clock
         @channel_meters = headless.engine.snapshot_meters
       end
@@ -956,6 +1009,9 @@ module Garnet::Audio
       @overflow = [] of CueFinished | OutputError
       @thread : Garnet::OwnerThread?
       @shared_stats : PlaybackStats? = nil
+      {% if flag?(:garnet_profile) %}
+        @shared_profile = Mixer::ProfileSnapshot.new
+      {% end %}
       @shared_clock = 0_u64
       @shared_running = false
       @shared_meters : ChannelMeters = ChannelMeters.new(BusMeter.new)
@@ -990,6 +1046,9 @@ module Garnet::Audio
       def collect(into : Array(CueFinished | OutputError)) : Nil
         @completions.drain { |event| into << event }
         @lock.synchronize do
+          {% if flag?(:garnet_profile) %}
+            @profile = @shared_profile
+          {% end %}
           @stats = @shared_stats
           @sample_clock = @shared_clock
           @device_running = @shared_running
@@ -1062,7 +1121,13 @@ module Garnet::Audio
           publish
           stats = device.try(&.stats)
           meters = engine.snapshot_meters
+          {% if flag?(:garnet_profile) %}
+            profile = engine.mixer.profile_snapshot
+          {% end %}
           @lock.synchronize do
+            {% if flag?(:garnet_profile) %}
+              @shared_profile = profile
+            {% end %}
             @shared_stats = stats
             @shared_clock = engine.mixer.sample_clock
             @shared_running = started
