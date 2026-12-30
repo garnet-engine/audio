@@ -756,9 +756,31 @@ Parameters use the node ID as their stable key. Each play gets its own
 oscillators, filter history, seeded noise and parameter ramps. A ramp lasts
 the specified number of mixer frames, so 2,400 frames take 50 ms at 48 kHz.
 Duration is in seconds, up to 600. Zero sustains until stopped. The output
-routes to the named mixer bus, defaulting to `sfx`. For clip nodes pass a
-second argument to `play_patch`, a hash mapping each authored clip path to
-its decoded `Sound`. Only clips feeding the output need to be loaded.
+routes to the named mixer bus, defaulting to `sfx`.
+
+For clip nodes, map each authored clip path to a decoded `Sound` in the
+second argument or to a file in `streams:`. Use PCM for frequently repeated
+short hits and stream long recordings. An explicit PCM entry takes priority.
+Only nodes feeding the output need a mapping.
+
+```crystal
+files = {"sea.wav" => Garnet::Audio::MusicStream.new("assets/audio/sea.wav")}
+cue = output.play_patch(patch, {"bell.wav" => bell}, streams: files)
+```
+
+Each streamed node has an independent cursor, even when two nodes use the
+same file. The mixer opens and primes files on first render, including
+nodes waiting for a trigger. It decodes at the mixer rate and discovers
+the loop boundary at EOF. No duration scan or full PCM copy is required.
+Each node uses 32 KiB of stereo read-ahead plus decoder storage. Opening,
+refilling and rewinding run on the mixer thread, so slow storage can affect
+render time. A missing or empty file fails the cue.
+
+`PatchSource.new` accepts the same clip maps for offline rendering. Keep
+the render rate fixed for streamed patches. Inspect `stream_count` for the
+number of streamed nodes and `stream_buffer_bytes` for their allocated PCM
+buffers. The mixer closes its sources automatically. When calling `render`
+directly, close the source if you stop early.
 
 #### Fire events inside a patch
 

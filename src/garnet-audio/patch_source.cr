@@ -1,4 +1,5 @@
 require "./sound_patch"
+require "./patch_stream"
 
 module Garnet::Audio
   # Each voice owns its phase, random stream, filters and control ramps.
@@ -12,6 +13,7 @@ module Garnet::Audio
       @filter_r = 0.0
       @input : Array(Unit?)
       @clip : Sound?
+      getter stream : ClipStream?
       @value = 0.0
       @target = 0.0
       @remaining = 0
@@ -22,12 +24,16 @@ module Garnet::Audio
       getter hit_count = 0_i64
       getter last_hit : Int64?
 
-      def initialize(@node : PatchNode, units : Array(Unit), clips : Hash(String, Sound))
+      def initialize(@node : PatchNode, units : Array(Unit), clips, streams)
         @input = @node.inputs.map { |index| index < 0 ? nil : units[index] }
         @value = @node.values.first? || 0.0
         @hits = Array(Int64).new(MAX_HITS) if @node.live_trigger?
         if name = @node.clip
-          @clip = clips[name]? || raise ArgumentError.new("Missing patch clip #{name}")
+          @clip = clips[name]?
+          unless @clip
+            file = streams[name]? || raise ArgumentError.new("Missing patch clip #{name}")
+            @stream = ClipStream.new(file.path)
+          end
         end
       end
 
@@ -158,23 +164,42 @@ module Garnet::Audio
       end
 
       private def sample_clip(rate)
-        clip = @clip || return
+        if stream = @stream
+          interpolate(stream, rate, rate)
+        elsif clip = @clip
+          interpolate(clip, clip.sample_rate, rate)
+        end
+      end
+
+      private def pair(clip : Sound, index)
+        return if index >= clip.frames
+        offset = index.to_i * 2
+        pcm = clip.samples
+        {pcm[offset], pcm[offset + 1]}
+      end
+
+      private def pair(stream : ClipStream, index)
+        stream.at(index)
+      end
+
+      private def interpolate(clip, clip_rate, rate)
         looping = input(1) >= 0.5
-        if @phase >= clip.frames
+        i = @phase.to_i64
+        a = pair(clip, i)
+        unless a
           unless looping
             @left = @right = 0.0
             return
           end
           @phase %= clip.frames
+          i = @phase.to_i64
+          a = pair(clip, i) || raise Error.new("Patch clip ended on rewind")
         end
-        i = @phase.to_i
-        j = i + 1
-        j = looping ? 0 : i if j == clip.frames
+        b = pair(clip, i + 1) || (looping ? pair(clip, 0_i64) : nil) || a
         t = @phase - i
-        pcm = clip.samples
-        @left = pcm[i * 2].to_f64 * (1.0 - t) + pcm[j * 2].to_f64 * t
-        @right = pcm[i * 2 + 1].to_f64 * (1.0 - t) + pcm[j * 2 + 1].to_f64 * t
-        @phase += input(0).clamp(0.05, 4.0) * clip.sample_rate / rate
+        @left = a[0].to_f64 * (1.0 - t) + b[0].to_f64 * t
+        @right = a[1].to_f64 * (1.0 - t) + b[1].to_f64 * t
+        @phase += input(0).clamp(0.05, 4.0) * clip_rate / rate
       end
 
       private def process(op, right, rate)
@@ -215,19 +240,23 @@ module Garnet::Audio
     @triggers = {} of String => Unit
     @parameters = {} of String => Unit
     @rng : Random
+    @streams = [] of ClipStream
+    @stream_rate : Int32?
 
-    def initialize(@patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound)
+    def initialize(@patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
+                   *, streams : Hash(String, MusicStream) = {} of String => MusicStream)
       @rng = Random.new(@patch.seed)
       @patch.program.each do |node|
-        unit = Unit.new(node, @units, clips)
+        unit = Unit.new(node, @units, clips, streams)
         @triggers[node.id] = unit if node.live_trigger?
         @parameters[node.id] = unit if node.live_parameter?
+        unit.stream.try { |stream| @streams << stream }
         @units << unit
       end
       # Preserve the ability to set disconnected top-level defaults.
       (@patch.output + 1...@patch.nodes.size).each do |index|
         node = @patch.nodes[index]
-        @parameters[node.id] = Unit.new(node, @units, clips) if node.op.parameter?
+        @parameters[node.id] = Unit.new(node, @units, clips, streams) if node.op.parameter?
       end
     end
 
@@ -249,9 +278,34 @@ module Garnet::Audio
       end
     end
 
+    def stream_count : Int32
+      @streams.size
+    end
+
+    def stream_buffer_bytes : Int64
+      @streams.sum(0_i64, &.buffer_bytes)
+    end
+
+    def close : Nil
+      @finished = true
+      @streams.each(&.close)
+    end
+
+    # Open on the mixer owner, never on the thread queuing a play request.
+    private def prepare_streams(rate)
+      if @stream_rate
+        raise ArgumentError.new("Cannot change patch stream rate") unless @stream_rate == rate
+        return
+      end
+      @streams.each(&.open(rate))
+      @stream_rate = rate
+    end
+
     def render(output : Slice(Float32), sample_rate : Int32) : Int32
       Audio.check_rate(sample_rate)
       raise ArgumentError.new("Expected stereo samples") if output.size.odd?
+      return 0 if @finished || output.empty?
+      prepare_streams(sample_rate) unless @streams.empty?
       count = output.size // 2
       limit = (@patch.duration * sample_rate).round.to_i64
       if @patch.duration > 0
@@ -264,8 +318,11 @@ module Garnet::Audio
         output[i * 2 + 1] = last.right.to_f32
         @frame += 1
       end
-      @finished = @patch.duration > 0 && @frame >= limit
+      close if @patch.duration > 0 && @frame >= limit
       count
+    rescue ex
+      close
+      raise ex
     end
   end
 end

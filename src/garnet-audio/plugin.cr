@@ -183,8 +183,9 @@ module Garnet::Audio
 
     # Instantiate a private source before transferring it to the mixer.
     def play_patch(patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
-                   *, parameters : Hash(String, Float64) = {} of String => Float64) : Cue
-      source = PatchSource.new(patch, clips)
+                   *, parameters : Hash(String, Float64) = {} of String => Float64,
+                   streams : Hash(String, MusicStream) = {} of String => MusicStream) : Cue
+      source = PatchSource.new(patch, clips, streams: streams)
       parameters.each { |name, value| source.parameter(name, value) }
       cue = next_cue
       send(&.patch_cue(cue, source))
