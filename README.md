@@ -375,6 +375,41 @@ frames. Continue draining mixer completion events for one-shot accents.
   boundary replaces the pending fade and stops its pickup. An in-progress
   fade continues up to the next change. `stop` releases stems and accents.
 
+### Sequence independent recordings
+
+An adaptive music asset can also include a `playlist`. Use the playlist
+for consecutive sections and the stem player for layers that run together.
+Each section names its clip, tempo, start offset in beats and optional
+length in beats. Omit the length to play to the end of the recording.
+For example, at 120 BPM, `entry_beats: 2` skips the first second.
+The tempo sets the timing grid and leaves the recorded pitch and speed alone.
+
+```crystal
+list = music.playlist || raise "Choose a song with a playlist"
+streams = list.sounds.to_h do |sound|
+  {sound, Garnet::Audio::MusicStream.measure(paths[sound], mixer.sample_rate)}
+end
+source = Garnet::Audio::PlaylistSource.new(list, streams, mixer.sample_rate,
+  beats_per_bar: music.beats_per_bar)
+voice = mixer.play_source(source, bus: music_bus)
+source.queue("Chorus", "bar")
+```
+
+Measure the recordings during loading. Each playlist supports up to 64
+uniquely named sections. The source opens a decoder per distinct sound
+before playback and uses one voice. Pass `start:` to begin at a zero-based
+section index. Setting `loop` on the playlist wraps the last section to
+the first. An explicit jump takes precedence over the normal order.
+
+Call `queue` on the mixer owner thread with `beat`, `bar` or `end` (default).
+The next beat or bar is relative to the current section's entry, using
+its tempo. The end of the section is the latest possible jump. Another
+request replaces the pending jump. Use `cancel_jump` to restore normal order.
+The source exposes `current`, `queued`, `position` and `remaining`. The two
+frame counts use the mixer rate. Transitions are cuts, so choose clean
+edit points. Seek costs depend on the codec. The mixer closes the source
+on completion or stop. Close it yourself if you never submit it.
+
 ### Drive an authored mixer from the game
 
 Pass a loaded `MixerConfig` to `Audio::Plugin.new(mixer_config: config)`
