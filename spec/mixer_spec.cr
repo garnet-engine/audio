@@ -207,3 +207,62 @@ describe "Kino PCM decoding integration (all audio formats)" do
     end
   end
 end
+
+describe "Stream pitch" do
+  it "matches PCM through single-frame refills, loop seams, pitch ramps, filters, seek and pitch binding" do
+    decoded = Audio::Mixer.new
+    stream = Audio::Mixer.new
+    sound = Audio::Sound.decode(mono_wave)
+    left = decoded.play(sound, loop_frames: {0, 2}, at: 2_u64)
+    right = stream.play_stream(IO::Memory.new(mono_wave), loop: true, buffer_frames: 1, at: 2_u64)
+    render = ->(frames : Int32) do
+      a = Slice(Float32).new(frames * 2)
+      b = Slice(Float32).new(frames * 2)
+      decoded.render(a)
+      stream.render(b)
+      b.each_with_index { |sample, index| sample.should be_close(a[index], 1e-5) }
+    end
+    render.call(5)
+    decoded.pitch(left, 0.5)
+    stream.pitch(right, 0.5)
+    render.call(3)
+    { {decoded, left}, {stream, right} }.each do |mixer, voice|
+      mixer.set_pitch(voice, 2.5, Audio::Tween.linear(0.0005))
+      mixer.set_occlusion(voice, 0.6, Audio::Tween.linear(0.0003))
+      mixer.set_pan(voice, -0.6, Audio::Tween.linear(0.0004))
+    end
+    render.call(7)
+    render.call(49)
+    { {decoded, left}, {stream, right} }.each do |mixer, voice|
+      mixer.seek(voice, 1)
+      mixer.bind_voice_pitch(voice, mixer.add_tweener(0.75), Audio::ModulatorMapping.new(0.5, 2.0, 0.5, 2.0))
+    end
+    render.call(29)
+  ensure
+    decoded.try(&.close)
+    stream.try(&.close)
+  end
+end
+
+it "interpolates only inside a pitched region, releases at its exact end and clears lookahead on seek" do
+  recording = Audio::Recording.new(48000, 2)
+  recording.append(Slice[1_f32, 1_f32, 0.25_f32, -0.25_f32, 0.75_f32, -0.75_f32, 1_f32, 1_f32])
+  encoded = IO::Memory.new
+  recording.write_wav(encoded, bits: 32)
+  source = Garnet::Content::MemorySource.new(encoded.to_slice)
+  mixer = Audio::Mixer.new
+  region = Audio::StreamRegion.new(1, 3)
+  expect_raises(ArgumentError) { mixer.play_stream(source, pitch: Float64::NAN) }
+  voice = mixer.play_stream(source, pitch: 0.5, buffer_frames: 1, region: region)
+  output = Slice(Float32).new(8)
+  mixer.render(output[0, 2])
+  mixer.seek(voice, 1)
+  mixer.render(output)
+  output.should eq(Slice[0.25_f32, -0.25_f32, 0.5_f32, -0.5_f32, 0.75_f32, -0.75_f32, 0.75_f32, -0.75_f32])
+  mixer.drain_events.should eq([Audio::Completion.new(voice, :finished, 5_u64)])
+  mixer.play_stream(source, pitch: 0.5, region: region, loop: true)
+  mixer.render(output)
+  output[6..].should eq(Slice[0.5_f32, -0.5_f32])
+ensure
+  mixer.try(&.close)
+end

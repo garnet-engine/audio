@@ -64,8 +64,13 @@ mixer sample rate. Both `Mixer#play_stream` and `Output#stream` accept
 `loop: true` playback returns to the region start or, without a region, to
 the file start. Seeks are absolute and must stay inside the region. Seeking
 and looping require a seekable source. Codec seek precision can vary.
-Streams support occlusion and its automation. Use decoded `Sound` voices
-for pitch control. A stream read error emits a `Failed`
+Streams support occlusion and pitch automation. Pass `pitch: 0.5` for
+half-speed playback or `pitch: 2.0` for double speed. Pitch and playback
+speed change together. Retune a running stream with `output.pitch(cue, ratio)`
+or use `mixer.pitch`, `mixer.set_pitch` and `mixer.bind_voice_pitch` on its
+owner thread. Linear interpolation crosses decoder buffers and wraps to the
+region start when looping. Seeks discard fractional position and buffered
+samples. A stream read error emits a `Failed`
 completion. Call `mixer.close` on its owner thread to release active decoders.
 
 The optional scene binding supplies listener-relative gain and pan. Platform
@@ -401,6 +406,29 @@ example plays an indefinite sequence of footsteps on the effects bus.
   }
 }
 ```
+
+A variation group can mix short decoded sounds and long disk streams.
+Use the entry's sound name as the key in exactly one table. The same
+`streams:` keyword works with `SfxBankPlayer.new`, `engine.bank_player` and
+`output.play_pattern`. For example, a group named `weather` might use both
+a short crack and a long rolling thunder recording.
+
+```crystal
+clips = {"crack.wav" => crack}
+streams = {"roll.wav" => Garnet::Audio::MusicStream.measure(roll_path, output.sample_rate)}
+cue = output.play_pattern(bank, clips, "weather", streams: streams)
+```
+
+For manual triggers and fixed intervals, `MusicStream.new(path)` needs
+no prior scan. For `after_clip`, measure each streamed entry at the mixer
+rate before starting the pattern. Do this during loading, outside the
+mixer thread. Measurement decodes in blocks to know the exact duration.
+The player accounts for the selected pitch when scheduling the next onset.
+Each stream opens its file on the mixer owner when triggered, so use PCM
+for frequent or latency-sensitive sounds. Streams count against group and
+mixer voice limits and stay outside the PCM virtualization budget. A missing
+stream ends the pattern with an error available through `run.error` or
+the game's failed cue event.
 
 Pass the loaded bank and a sound table keyed by the entry names to
 the game's `Audio::Output`. The cue covers the whole run, including the

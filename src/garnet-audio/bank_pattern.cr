@@ -96,6 +96,7 @@ module Garnet::Audio
     getter next_frame : UInt64
     getter attempts = 0_u64
     getter skipped = 0_u64
+    getter error : String?
     getter? repeating = true
     getter parameters : Hash(String, String)
     @voices = [] of Voice
@@ -110,7 +111,7 @@ module Garnet::Audio
     @backoff = false
 
     # :nodoc:
-    def initialize(@player : SfxBankPlayer, @mixer : Mixer, @sounds : Hash(String, Sound),
+    def initialize(@player : SfxBankPlayer, @mixer : Mixer,
                    @group : String, @pattern : BankPattern, @parameters : Hash(String, String),
                    @observer : Proc(BankAttempt, Nil)?, @intensity : Float64 = 0.0)
       @point = @pattern.at(@intensity)
@@ -156,13 +157,29 @@ module Garnet::Audio
     # :nodoc:
     def tick : Nil
       @voices.select! { |voice| @mixer.active?(voice) }
-      result = @player.attempt(@group, @parameters, @point.gain, 0_f32, @selection, notify: false, pitch_scale: @point.pitch)
-      @voices << result.voice if result
+      result = begin
+        @player.attempt(@group, @parameters, @point.gain, 0_f32, @selection, notify: false, pitch_scale: @point.pitch)
+      rescue ex : Error
+        @attempts &+= 1
+        stream_failed(ex.message || "Could not open bank stream")
+        @observer.try(&.call(BankAttempt.new(@mixer.sample_clock, @group, nil, @error)))
+        return
+      end
+      if result
+        @mixer.own_pattern_stream(result.voice, self)
+        @voices << result.voice
+      end
       @attempts &+= 1
       @skipped &+= 1 unless result
       @repeating = @pattern.count.zero? || @attempts < @pattern.count
       schedule_next(result) if @repeating
       @observer.try(&.call(BankAttempt.new(@mixer.sample_clock, @group, result, @player.last_skip)))
+    end
+
+    # :nodoc:
+    def stream_failed(message : String) : Nil
+      @error ||= message
+      stop(tails: true)
     end
 
     private def schedule_next(result)
@@ -171,8 +188,7 @@ module Garnet::Audio
       @remaining = 1.0
       @backoff = result.nil?
       if @pattern.after_clip && result
-        clip = @sounds[result.sound_id]
-        @gap_start += (clip.frames.to_f64 * @mixer.sample_rate / (clip.sample_rate.to_f64 * result.pitch)).ceil.to_u64
+        @gap_start += @player.duration_frames(result)
       end
       @gap_frames = gap_frames
       @next_frame = @gap_start + @gap_frames

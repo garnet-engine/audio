@@ -175,6 +175,11 @@ module Garnet::Audio
 
     private class Streaming
       include Occlusion
+      getter pitch_param = Parameter.new(1.0, min: 0.001, max: 64.0)
+      property pattern : BankPlayback?
+      @current : Tuple(Float32, Float32)?
+      @following : Tuple(Float32, Float32)?
+      @fraction = 0.0
       @region : StreamRegion?
       getter bus : Int32, error : String?
       getter gain_param : Parameter
@@ -259,6 +264,12 @@ module Garnet::Audio
         if (region = @region) && !(region.first <= frame < region.limit)
           raise ArgumentError.new("Seek outside stream region")
         end
+        reposition(frame)
+        @current = @following = nil
+        @fraction = 0.0
+      end
+
+      private def reposition(frame)
         dec = @decoder || raise Error.new("Audio stream is closed")
         dec.seek(frame.to_i64)
         @count = @cursor = 0
@@ -268,6 +279,14 @@ module Garnet::Audio
 
       def mix(output : Slice(Float32), first : Int32, frames : Int32, sample_clock : UInt64,
               clocks : Hash(ClockId, Clock), modulators : Hash(ModulatorId, Modulator)) : Int32?
+        if @current || @pitch_param.automated? || @pitch_param.value != 1
+          mix_pitched(output, first, frames, sample_clock, clocks, modulators)
+        else
+          mix_unpitched(output, first, frames, sample_clock, clocks, modulators)
+        end
+      end
+
+      private def mix_unpitched(output, first, frames, sample_clock, clocks, modulators) : Int32?
         offset = first
         automated = @gain_param.automated? || @pan_param.automated? ||
                     @occlusion_param.automated? || @occlusion_param.value > 1e-4
@@ -331,9 +350,59 @@ module Garnet::Audio
         fill
         return true if @count > 0
         return false unless @loop
-        seek(@region.try(&.first) || 0_i64)
+        reposition(@region.try(&.first) || 0_i64)
         fill
         @count > 0
+      end
+
+      # Keep the bracketing stereo frames across blocks. A refill may wrap
+      # to a region start or replace even a single-frame decoder buffer.
+      private def read_frame
+        return unless @cursor < @count || refill
+        index = @cursor * 2
+        @cursor += 1
+        {@buffer[index], @buffer[index + 1]}
+      end
+
+      private def advance_input(pitch)
+        @fraction += pitch
+        while @fraction >= 1
+          @fraction -= 1
+          @current = @following
+          return false unless @current
+          @following = read_frame
+        end
+        true
+      end
+
+      private def mix_pitched(output, offset, frames, clock, clocks, modulators) : Int32?
+        rate = @decoder.try(&.sample_rate) || raise Error.new("Audio stream is closed")
+        unless @current
+          @current = read_frame
+          @following = read_frame if @current
+        end
+        while offset < frames
+          current = @current || return offset
+          following = @following || current
+          fraction = @fraction.to_f32
+          left = current[0] + (following[0] - current[0]) * fraction
+          right = current[1] + (following[1] - current[1]) * fraction
+          at = clock + offset.to_u64
+          amount = @occlusion_param.sample(offset, at, clocks, modulators).to_f32
+          left, right = filter(left, right, amount, rate)
+          gain = @gain_param.sample(offset, at, clocks, modulators).to_f32
+          pan = @pan_param.sample(offset, at, clocks, modulators).to_f32
+          l_gain, r_gain = pan_gains(gain, pan)
+          output[offset * 2] += left * l_gain
+          output[offset * 2 + 1] += right * r_gain
+          pitch = @pitch_param.sample(offset, at, clocks, modulators)
+          offset += 1
+          return offset unless advance_input(pitch)
+        end
+        nil
+      rescue error : Error
+        @error = error.message
+        offset
       end
 
       private def mix_constant(output : Slice(Float32), offset : Int32, count : Int32,
@@ -708,7 +777,6 @@ module Garnet::Audio
       check_owner
       lookup_modulator(mod)
       state = playback(voice)
-      raise ArgumentError.new("Pitch is not available for decoded streams") if state.is_a?(Streaming)
       state.pitch_param.bind(mod.id, mapping)
     end
 
@@ -832,54 +900,51 @@ module Garnet::Audio
     # Decoding occurs on the mixer owner as it fills the output ring.
     def play_stream(path : Path | String, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
                     at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096, region : StreamRegion? = nil,
-                    start_time : StartTime = StartTime.immediate) : Voice
-      gain_f, pan_f = gain.to_f32, pan.to_f32
-      check_owner
-      check_bus(bus)
-      check_gain(gain_f)
-      check_pan(pan_f)
-      start_frame, pending_clock = resolve_start_time(at, start_time)
-      voice = reserve_voice
-      @voices[voice] = Streaming.new(path.to_s, sample_rate, bus.index, start_frame, gain_f, pan_f,
-        loop, buffer_frames, pending_clock, region)
-      voice
+                    start_time : StartTime = StartTime.immediate, pitch : Number = 1_f32) : Voice
+      start_stream(bus, gain, pan, pitch, at, start_time) do |gain_f, pan_f, start_frame, pending_clock|
+        Streaming.new(path.to_s, sample_rate, bus.index, start_frame, gain_f, pan_f,
+          loop, buffer_frames, pending_clock, region)
+      end
     end
 
     # Streams encoded audio (WAV, FLAC, or MP3) directly from any Crystal `IO` via `Kino::Audio::Decoder`.
     def play_stream(io : IO, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
                     at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096, region : StreamRegion? = nil,
-                    start_time : StartTime = StartTime.immediate) : Voice
-      gain_f, pan_f = gain.to_f32, pan.to_f32
-      check_owner
-      check_bus(bus)
-      check_gain(gain_f)
-      check_pan(pan_f)
-      start_frame, pending_clock = resolve_start_time(at, start_time)
-      voice = reserve_voice
-      @voices[voice] = Streaming.new(io, sample_rate, bus.index, start_frame, gain_f, pan_f,
-        loop, buffer_frames, owns_io: false, pending_clock: pending_clock, region: region)
-      voice
+                    start_time : StartTime = StartTime.immediate, pitch : Number = 1_f32) : Voice
+      start_stream(bus, gain, pan, pitch, at, start_time) do |gain_f, pan_f, start_frame, pending_clock|
+        Streaming.new(io, sample_rate, bus.index, start_frame, gain_f, pan_f,
+          loop, buffer_frames, owns_io: false, pending_clock: pending_clock, region: region)
+      end
     end
 
     # Streams encoded audio from *source*, like the path overload.
     def play_stream(source : Content::Source, bus : Bus = master, gain : Number = 1_f32, pan : Number = 0_f32,
                     at : UInt64 = sample_clock, *, loop = false, buffer_frames = 4096, region : StreamRegion? = nil,
-                    start_time : StartTime = StartTime.immediate) : Voice
-      gain_f, pan_f = gain.to_f32, pan.to_f32
+                    start_time : StartTime = StartTime.immediate, pitch : Number = 1_f32) : Voice
+      start_stream(bus, gain, pan, pitch, at, start_time) do |gain_f, pan_f, start_frame, pending_clock|
+        if source.is_a?(Content::FileSource)
+          source.open { }
+          Streaming.new(source.path, sample_rate, bus.index, start_frame, gain_f, pan_f,
+            loop, buffer_frames, pending_clock, region)
+        else
+          Streaming.new(source.open(&.getb_to_end), sample_rate, bus.index, start_frame, gain_f, pan_f,
+            loop, buffer_frames, pending_clock, region)
+        end
+      end
+    end
+
+    private def start_stream(bus, gain, pan, pitch, at, start_time, &)
+      gain_f, pan_f, pitch_f = gain.to_f32, pan.to_f32, pitch.to_f32
       check_owner
       check_bus(bus)
       check_gain(gain_f)
       check_pan(pan_f)
+      check_pitch(pitch_f)
       start_frame, pending_clock = resolve_start_time(at, start_time)
       voice = reserve_voice
-      @voices[voice] = if source.is_a?(Content::FileSource)
-                         source.open { }
-                         Streaming.new(source.path, sample_rate, bus.index, start_frame, gain_f, pan_f,
-                           loop, buffer_frames, pending_clock, region)
-                       else
-                         Streaming.new(source.open(&.getb_to_end), sample_rate, bus.index, start_frame, gain_f, pan_f,
-                           loop, buffer_frames, pending_clock, region)
-                       end
+      stream = yield gain_f, pan_f, start_frame, pending_clock
+      stream.pitch_param.set(pitch_f.to_f64)
+      @voices[voice] = stream
       voice
     end
 
@@ -1066,7 +1131,6 @@ module Garnet::Audio
       pitch_f = pitch.to_f32
       check_pitch(pitch_f)
       state = playback(voice)
-      raise ArgumentError.new("Pitch is available for in-memory sounds") if state.is_a?(Streaming)
       state.pitch_param.set(pitch_f.to_f64)
     end
 
@@ -1076,7 +1140,6 @@ module Garnet::Audio
       check_pitch(target_f)
       validate_tween(tween)
       state = playback(voice)
-      raise ArgumentError.new("Pitch is available for in-memory sounds") if state.is_a?(Streaming)
       state.pitch_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
     end
 
@@ -1132,6 +1195,12 @@ module Garnet::Audio
         events.clear
         @spare_events = events
       end
+    end
+
+    # :nodoc:
+    def own_pattern_stream(voice : Voice, run : BankPlayback) : Nil
+      state = playback(voice)
+      state.pattern = run if state.is_a?(Streaming)
     end
 
     # :nodoc:
@@ -1219,6 +1288,8 @@ module Garnet::Audio
           render_segment(output[0, count * 2], rendered)
           output = output[count * 2..]
           rendered += count
+          # A failed decoder may have cancelled the next trigger.
+          next unless @patterns.first? == run
         end
         @patterns.shift
         run.tick
@@ -1320,6 +1391,10 @@ module Garnet::Audio
         if state = @voices.delete(event.voice)
           close_voice_state(state)
           next if state.is_a?(Playback) && !state.notify?
+          if state.is_a?(Streaming) && (run = state.pattern)
+            event.error.try { |message| run.stream_failed(message) }
+            next
+          end
         end
         @events << event
       end
@@ -1490,9 +1565,7 @@ module Garnet::Audio
       if state.is_a?(Occlusion)
         state.occlusion_param.advance_silent(count, @sample_clock, @clocks, @modulators)
       end
-      unless state.is_a?(Streaming)
-        state.pitch_param.advance_silent(count, @sample_clock, @clocks, @modulators)
-      end
+      state.pitch_param.advance_silent(count, @sample_clock, @clocks, @modulators)
     end
 
     private def settle_voice_params(state : VoiceState, finish : UInt64) : Nil
@@ -1501,9 +1574,7 @@ module Garnet::Audio
       if state.is_a?(Occlusion)
         state.occlusion_param.settle(finish, @modulators)
       end
-      unless state.is_a?(Streaming)
-        state.pitch_param.settle(finish, @modulators)
-      end
+      state.pitch_param.settle(finish, @modulators)
     end
 
     private def check_occlusion(amount : Float32) : Nil
