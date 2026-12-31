@@ -36,15 +36,15 @@ module Garnet::Audio
 
     # Preserve delay lines and detector history across automation. A static
     # rack takes the normal block path, including after the last ramp ends.
-    def process_mix(buffer, rate, clock, clocks, modulators)
-      return process(buffer, rate) unless @ramping
+    def process_mix(buffer, rate, clock, clocks, modulators, rendered = 0)
+      return process_segment(buffer, rate, rendered) unless @ramping
       frames = buffer.size // 2
       frames.times do |i|
         @lanes.each_value do |lane|
           next unless lane.parameter.automated?
           lane.write.call(lane.parameter.sample(i, clock + i.to_u64, clocks, modulators))
         end
-        process(buffer[i * 2, 2], rate)
+        process_segment(buffer[i * 2, 2], rate, rendered + i)
       end
       @ramping = false
       @lanes.each_value do |lane|

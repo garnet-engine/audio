@@ -1385,7 +1385,7 @@ module Garnet::Audio
       @bus_order.each do |bus_idx|
         group = @buses[bus_idx]
         buf = bus_slices[bus_idx]
-        group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators) }
+        group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators, rendered) }
         group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)

@@ -372,6 +372,15 @@ the mixer thread.
   rate (default 48 kHz). Bypass reads 0 dB. Each stage floors nulls at
   −150 dB. Use a separate instance for UI queries while the mixer renders.
   Read per-bus peak and RMS levels after each block with `mixer.meter(bus)`.
+- **Dynamics monitoring.** On a `Compressor`, `LookaheadCompressor` or their
+  limiter presets, `output_db(input_db)` predicts settled output including
+  makeup gain. These are finite-ratio processors. Attack and release affect
+  transients, and a limiter can exceed its nominal ceiling. After rendering,
+  `dynamics_meter` reports independent stereo maxima for the whole block,
+  including segments split by automation and scheduled events. `input_peak`
+  and `output_peak` are linear amplitudes. `reduction_db` is the greatest
+  attenuation before makeup, expressed as a positive number. Bypass passes
+  both channels unchanged and reports zero reduction.
 - **Mixer configs & snapshots (`.mixer.json`):** `MixerConfig` builds buses,
   DSP insert racks, and named `MixerSnapshot`s applied with synchronized control
   ramps via `mixer.apply_snapshot(snapshot, buses, 250.milliseconds)`.

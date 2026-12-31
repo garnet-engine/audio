@@ -530,9 +530,9 @@ module Garnet::Audio
     end
   end
 
-  # Soft-knee lookahead stereo compressor / brickwall limiter (default 6ms
+  # Soft-knee lookahead stereo compressor / high-ratio limiter (default 6ms
   # lookahead). Uses a fixed ring buffer for zero-allocation `#process`.
-  class LookaheadCompressor < Effect
+  class LookaheadCompressor < DynamicsEffect
     property threshold_db : Float32
     property knee_db : Float32
     property ratio : Float32
@@ -567,8 +567,7 @@ module Garnet::Audio
         release_ms: release_ms, lookahead_ms: lookahead_ms, makeup_db: 0_f32)
     end
 
-    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
-      return if @bypassed
+    protected def process_dynamics(buffer : Slice(Float32), sample_rate : Int32) : Nil
       ensure_delay(sample_rate)
       dt = 1.0 / {sample_rate.to_f64, 1.0}.max
       attack_alpha = (1.0 - ::Math.exp(-dt / (@attack_ms.to_f64 * 0.001))).to_f32
@@ -598,10 +597,12 @@ module Garnet::Audio
           buffer[idx] = in_l * gain
           buffer[idx + 1] = in_r * gain
         end
+        measure_dynamics(peak, buffer[idx], buffer[idx + 1], -@gain_reduction_db)
       end
     end
 
     def reset : Nil
+      super
       @gain_reduction_db = 0_f32
       @delay_cursor = 0
       @delay_l.fill(0_f32) unless @delay_l.empty?
@@ -625,14 +626,17 @@ module Garnet::Audio
 
     private def compute_reduction_db(peak : Float32) : Float32
       return 0_f32 if peak <= Float32::EPSILON
-      input_db = (20.0 * ::Math.log10(peak.to_f64)).to_f32
-      over = input_db - @threshold_db
-      inv_slope = 1_f32 / @ratio - 1_f32
+      -reduction_for(20.0 * ::Math.log10(peak.to_f64))
+    end
+
+    private def reduction_for(input_db)
+      over = input_db.to_f32 - @threshold_db
+      inv_slope = 1_f32 - 1_f32 / @ratio
       if @knee_db > 0_f32 && over > -0.5_f32 * @knee_db && over < 0.5_f32 * @knee_db
         kp = over + 0.5_f32 * @knee_db
-        {inv_slope * kp * kp / (2_f32 * @knee_db), 0_f32}.min
+        {inv_slope * kp * kp / (2_f32 * @knee_db), 0_f32}.max
       elsif over > 0_f32
-        {over * inv_slope, 0_f32}.min
+        {over * inv_slope, 0_f32}.max
       else
         0_f32
       end
