@@ -367,6 +367,10 @@ the mixer thread.
 - **Per-bus DSP insert racks & meters:** attach `BiquadFilter` (low-pass,
   high-pass, band-pass, notch, peaking, shelves), `Compressor` / `Compressor.limiter`,
   `DelayEffect`, or `ReverbEffect` to any bus via `mixer.add_effect(bus, effect)`.
+  Call `response_db(frequency_hz, sample_rate)` on a `BiquadFilter` or
+  three-band `EQFilter` to plot steady-state gain from DC to half the sample
+  rate (default 48 kHz). Bypass reads 0 dB. Each stage floors nulls at
+  −150 dB. Use a separate instance for UI queries while the mixer renders.
   Read per-bus peak and RMS levels after each block with `mixer.meter(bus)`.
 - **Mixer configs & snapshots (`.mixer.json`):** `MixerConfig` builds buses,
   DSP insert racks, and named `MixerSnapshot`s applied with synchronized control
