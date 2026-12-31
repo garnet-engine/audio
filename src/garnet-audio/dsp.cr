@@ -60,6 +60,24 @@ module Garnet::Audio
       @z1_l = @z2_l = @z1_r = @z2_r = 0.0
     end
 
+    # Steady-state magnitude in dB, with a finite floor at transmission zeros.
+    # Reuse the render coefficients without changing either channel's history.
+    def response_db(frequency_hz : Number, sample_rate : Int32 = SAMPLE_RATE) : Float64
+      Audio.check_rate(sample_rate)
+      unless frequency_hz >= 0 && frequency_hz <= sample_rate * 0.5
+        raise ArgumentError.new("Frequency must be between DC and Nyquist")
+      end
+      return 0.0 if @bypassed
+      update_coefficients(sample_rate) if sample_rate != @last_rate
+      angle = 2.0 * ::Math::PI * frequency_hz / sample_rate
+      cosine = ::Math.cos(angle)
+      sine = ::Math.sin(angle)
+      # Rotate both polynomials by one sample to evaluate their squared magnitudes.
+      numerator = ((@b0 + @b2) * cosine + @b1) ** 2 + ((@b0 - @b2) * sine) ** 2
+      denominator = ((1 + @a2) * cosine + @a1) ** 2 + ((1 - @a2) * sine) ** 2
+      10.0 * ::Math.log10({numerator / denominator, 1e-15}.max)
+    end
+
     def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
       return if @bypassed
       update_coefficients(sample_rate) if sample_rate != @last_rate
@@ -482,6 +500,13 @@ module Garnet::Audio
       @low.reset
       @mid.reset
       @high.reset
+    end
+
+    # Cascaded stage magnitudes add in decibels.
+    def response_db(frequency_hz : Number, sample_rate : Int32 = SAMPLE_RATE) : Float64
+      low = @low.response_db(frequency_hz, sample_rate)
+      return 0.0 if @bypassed
+      low + @mid.response_db(frequency_hz, sample_rate) + @high.response_db(frequency_hz, sample_rate)
     end
 
     def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
