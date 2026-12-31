@@ -102,6 +102,8 @@ module Garnet::Audio
       @filter_r = 0.0
       @input : Array(Unit?)
       @clip : Sound?
+      @region : PatchClipRange?
+      @looping = false
       getter stream : ClipStream?
       @value = 0.0
       @target = 0.0
@@ -134,10 +136,12 @@ module Garnet::Audio
           @looped = events["#{@node.id}.looped"] = Pulse.new
           @stopped = events["#{@node.id}.stopped"] = Pulse.new
           @playing = @input[2].nil?
-          @clip = clips[name]?
-          unless @clip
+          @looping = @node.values[1] >= 0.5
+          if clip = @clip = clips[name]?
+            @region = PatchClipRange.new(@node, clip.sample_rate)
+          else
             file = streams[name]? || raise ArgumentError.new("Missing patch clip #{name}")
-            @stream = ClipStream.new(file.path)
+            @stream = ClipStream.new(file.path, @node)
           end
         end
       end
@@ -280,12 +284,14 @@ module Garnet::Audio
         elsif event(2, frame)
           @phase = 0.0
           @playing = true
+          @looping = @node.values[1] >= 0.5
         end
         return unless @playing
+        @looping = false if event(4, frame)
         if stream = @stream
-          interpolate(stream, rate, rate, frame)
-        elsif clip = @clip
-          interpolate(clip, clip.sample_rate, rate, frame)
+          interpolate(stream, stream.region, rate, rate, frame)
+        elsif (clip = @clip) && (region = @region)
+          interpolate(clip, region, clip.sample_rate, rate, frame)
         end
       end
 
@@ -306,21 +312,26 @@ module Garnet::Audio
         stream.at(index)
       end
 
-      private def interpolate(clip, clip_rate, rate, frame)
-        looping = input(1) >= 0.5
-        i = @phase.to_i64
-        a = pair(clip, i)
+      private def interpolate(clip, region, clip_rate, rate, frame)
+        # Phase is relative to the trim start, even after a retrigger.
+        limit = @looping ? region.loop_limit : region.limit
+        i = region.first + @phase.to_i64
+        a = pair(clip, i) if i < limit
         unless a
-          # Looking ahead for interpolation must never fire a hit early.
-          # Fire when the playback cursor actually crosses the boundary.
-          return stop_clip(@finished, frame) unless looping
+          raise Error.new("Trim starts past end of #{@node.id}") if region.first >= clip.frames
+          return stop_clip(@finished, frame) unless @looping
+          span = {limit, clip.frames}.min - region.loop_first
+          raise Error.new("Loop starts past end of #{@node.id}") unless span > 0
           @looped.try(&.fire(frame))
-          @phase %= clip.frames
-          i = @phase.to_i64
+          offset = region.loop_first - region.first
+          @phase = offset + (@phase - offset) % span
+          i = region.first + @phase.to_i64
           a = pair(clip, i) || raise Error.new("Patch clip ended on rewind")
         end
-        b = pair(clip, i + 1) || (looping ? pair(clip, 0_i64) : nil) || a
-        t = @phase - i
+        b = pair(clip, i + 1) if i + 1 < limit
+        b ||= pair(clip, region.loop_first) if @looping
+        b ||= a
+        t = @phase - (i - region.first)
         @left = a[0].to_f64 * (1.0 - t) + b[0].to_f64 * t
         @right = a[1].to_f64 * (1.0 - t) + b[1].to_f64 * t
         @phase += input(0).clamp(0.05, 4.0) * clip_rate / rate

@@ -12,10 +12,11 @@ module Garnet::Audio
       @start = 0_i64
       @limit = 0_i64
       @previous : Stereo?
-      @first : Stereo = {0_f32, 0_f32}
+      @seam : Stereo?
+      getter! region : PatchClipRange
       getter frames = Int64::MAX
 
-      def initialize(@path : String)
+      def initialize(@path : String, @node : PatchNode)
         raise ArgumentError.new("Invalid patch clip path") if @path.includes?('\0')
       end
 
@@ -27,8 +28,10 @@ module Garnet::Audio
         file = @file = File.open(@path, "rb")
         decoder = @decoder = Kino::Audio::Decoder.new(file, sample_rate: rate, channels: 2)
         @buffer = Slice(Float32).new(BLOCK * 2)
-        raise Error.new("Empty patch clip: #{@path}") unless refill(decoder)
-        @first = pair(0)
+        range = @region = PatchClipRange.new(@node, rate)
+        @start = @limit = range.first
+        decoder.seek(@start) if @start > 0
+        raise Error.new("Empty patch clip region: #{@path}") unless refill(decoder)
       rescue ex : IO::Error | Kino::Audio::Error
         raise Error.new("Could not open patch clip: #{@path} (#{ex.message})")
       end
@@ -43,13 +46,13 @@ module Garnet::Audio
       def at(index : Int64) : Stereo?
         # Cache the seam so slow loops can look ahead repeatedly without
         # seeking away from the tail until playback actually wraps.
-        return @first if index.zero?
+        return @seam if @seam && index == region.loop_first
         return if index >= @frames
         if index < @start
-          return @previous if index == @start - 1
+          return @previous if @previous && index == @start - 1
           decoder = @decoder || raise Error.new("Closed patch clip")
-          decoder.seek(0_i64)
-          @start = @limit = 0_i64
+          decoder.seek(index)
+          @start = @limit = index
         end
         while index >= @limit
           return unless refill(@decoder || raise Error.new("Closed patch clip"))
@@ -73,6 +76,8 @@ module Garnet::Audio
         @previous = previous
         @start = @limit
         @limit += count
+        seam = region.loop_first
+        @seam = pair((seam - @start).to_i) if @start <= seam < @limit
         true
       end
     end

@@ -93,9 +93,13 @@ module Garnet::Audio
       in .sine?, .triangle? then [hz]
       in .pulse?            then [hz, PatchPin.new("width", 0.5, 0.01, 0.99)]
       in .noise?            then [] of PatchPin
-      in .clip?             then [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false), PatchPin.event, PatchPin.event("stop")]
-      in .lfo?              then [PatchPin.new("frequency", 2.0, 0.0, 100.0), PatchPin.new("depth", 0.5, 0.0, 1.0)]
-      in .envelope?         then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0), PatchPin.event]
+      in .clip?
+        pins = [PatchPin.new("speed", 1.0, 0.05, 4.0), PatchPin.new("loop", 0.0, 0.0, 1.0, 1.0, false),
+                PatchPin.event, PatchPin.event("stop"), PatchPin.event("release")]
+        PatchClipRange::FIELDS.each { |field| pins << PatchPin.new(field, 0.0, 0.0, 86400.0, 0.001, false) }
+        pins
+      in .lfo?      then [PatchPin.new("frequency", 2.0, 0.0, 100.0), PatchPin.new("depth", 0.5, 0.0, 1.0)]
+      in .envelope? then [PatchPin.new("attack", 0.01, 0.0, 10.0), PatchPin.new("decay", 0.6, 0.0, 10.0), PatchPin.event]
       in .adsr?
         [PatchPin.new("attack", 0.01, 0.0, 10.0, 0.001),
          PatchPin.new("decay", 0.1, 0.0, 10.0, 0.001),
@@ -113,6 +117,24 @@ module Garnet::Audio
       in .drive?                 then [signal, PatchPin.new("amount", 1.0, 0.0, 32.0)]
       in .pan?                   then [signal, PatchPin.new("position", 0.0, -1.0, 1.0)]
       in .output?                then [signal, PatchPin.new("gain", 0.2, 0.0, 1.0), PatchPin.event("finish")]
+      end
+    end
+  end
+
+  # Store absolute seconds in the document. Resolve half-open frame ranges
+  # once at the PCM or decoder rate, including clips inside subpatches.
+  struct PatchClipRange
+    FIELDS = %w[start_time end_time loop_start loop_end]
+    getter first : Int64, limit : Int64, loop_first : Int64, loop_limit : Int64
+
+    def initialize(node : PatchNode, rate : Int32)
+      values = node.values
+      @first = (values[5] * rate).round.to_i64
+      @limit = values[6].zero? ? Int64::MAX : (values[6] * rate).round.to_i64
+      @loop_first = values[7].zero? ? @first : (values[7] * rate).round.to_i64
+      @loop_limit = values[8].zero? ? @limit : (values[8] * rate).round.to_i64
+      unless @first <= @loop_first < @loop_limit <= @limit
+        raise ArgumentError.new("Set a nonempty loop inside the trimmed clip for #{node.id}")
       end
     end
   end
@@ -329,7 +351,9 @@ module Garnet::Audio
       clip = props["clip"]?.try(&.as_s) if op.clip?
       raise ArgumentError.new("Select a clip for #{id}") if op.clip? && !clip.try(&.presence)
       @visiting.delete(id)
-      @nodes << PatchNode.new(id, op, values, inputs, clip, key, ports)
+      node = PatchNode.new(id, op, values, inputs, clip, key, ports)
+      PatchClipRange.new(node, SAMPLE_RATE) if clip
+      @nodes << node
       @indices[id] = @nodes.size - 1
     end
 
