@@ -10,6 +10,11 @@ module Garnet::Audio
     # Processes interleaved stereo *buffer* (`frames * 2` Float32 samples) in place.
     abstract def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
 
+    # Automation and scheduled events can split one render into many calls.
+    protected def process_segment(buffer, rate, offset)
+      process(buffer, rate)
+    end
+
     # Clears internal delay/filter state.
     def reset : Nil
     end
@@ -153,14 +158,70 @@ module Garnet::Audio
     end
   end
 
-  # Stereo feed-forward dynamics compressor / brickwall limiter.
-  class Compressor < Effect
+  # Independent stereo maxima over the last render. Peaks are linear and
+  # reduction is positive attenuation in dB, before makeup gain.
+  record DynamicsMeter, input_peak : Float32 = 0_f32, output_peak : Float32 = 0_f32, reduction_db : Float64 = 0.0
+
+  abstract class DynamicsEffect < Effect
+    @input_peak = 0_f32
+    @output_peak = 0_f32
+    @reduction_peak = 0.0
+
+    def dynamics_meter : DynamicsMeter
+      DynamicsMeter.new(@input_peak, @output_peak, @reduction_peak)
+    end
+
+    # Steady-state transfer for a constant stereo peak, without advancing
+    # the envelope or delay line. Transients can exceed this curve.
+    def output_db(input_db : Number) : Float64
+      level = input_db.to_f64
+      raise ArgumentError.new("Input level must be finite") unless level.finite?
+      @bypassed ? level : level - reduction_for(level) + makeup_db
+    end
+
+    def reset : Nil
+      clear_meter
+    end
+
+    private def clear_meter
+      @input_peak = @output_peak = 0_f32
+      @reduction_peak = 0.0
+    end
+
+    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
+      process_segment(buffer, sample_rate, 0)
+    end
+
+    protected def process_segment(buffer, rate, offset)
+      clear_meter if offset.zero?
+      if @bypassed
+        buffer.each { |sample| @input_peak = sample.abs.to_f32 if sample.abs > @input_peak }
+        @output_peak = @input_peak
+      else
+        process_dynamics(buffer, rate)
+      end
+    end
+
+    @[AlwaysInline]
+    protected def measure_dynamics(peak, left, right, reduction)
+      @input_peak = peak.to_f32 if peak > @input_peak
+      output = {left.abs, right.abs}.max
+      @output_peak = output.to_f32 if output > @output_peak
+      @reduction_peak = reduction.to_f64 if reduction > @reduction_peak
+    end
+  end
+
+  # Stereo feed-forward dynamics compressor / high-ratio limiter.
+  class Compressor < DynamicsEffect
     property threshold_db : Float64
     property ratio : Float64
     property attack_ms : Float64
     property release_ms : Float64
     property makeup_db : Float64
-    getter last_gain_reduction_db : Float64 = 0.0
+
+    def last_gain_reduction_db : Float64
+      @reduction_peak
+    end
 
     @envelope = 0.0
 
@@ -176,32 +237,34 @@ module Garnet::Audio
     end
 
     def reset : Nil
+      super
       @envelope = 0.0
-      @last_gain_reduction_db = 0.0
     end
 
-    def process(buffer : Slice(Float32), sample_rate : Int32) : Nil
-      return if @bypassed
+    private def reduction_for(level)
+      level > @threshold_db ? (level - @threshold_db) * (1.0 - 1.0 / @ratio) : 0.0
+    end
+
+    protected def process_dynamics(buffer : Slice(Float32), sample_rate : Int32) : Nil
       attack_coeff = ::Math.exp(-1.0 / (sample_rate * (@attack_ms * 0.001)))
       release_coeff = ::Math.exp(-1.0 / (sample_rate * (@release_ms * 0.001)))
       makeup = 10.0 ** (@makeup_db / 20.0)
       frames = buffer.size // 2
-      peak_reduction = 0.0
 
       frames.times do |frame|
         idx = frame * 2
-        level = {buffer[idx].abs, buffer[idx + 1].abs}.max.to_f64
+        peak = {buffer[idx].abs, buffer[idx + 1].abs}.max
+        level = peak.to_f64
         coeff = level > @envelope ? attack_coeff : release_coeff
         @envelope = coeff * @envelope + (1.0 - coeff) * level
 
         env_db = @envelope > 1e-6 ? 20.0 * ::Math.log10(@envelope) : -120.0
-        gain_reduction = env_db > @threshold_db ? (env_db - @threshold_db) * (1.0 - 1.0 / @ratio) : 0.0
-        peak_reduction = gain_reduction if gain_reduction > peak_reduction
+        gain_reduction = reduction_for(env_db)
         gain = (10.0 ** (-gain_reduction / 20.0) * makeup).to_f32
         buffer[idx] *= gain
         buffer[idx + 1] *= gain
+        measure_dynamics(peak, buffer[idx], buffer[idx + 1], gain_reduction)
       end
-      @last_gain_reduction_db = peak_reduction
     end
   end
 
