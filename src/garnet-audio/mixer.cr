@@ -15,6 +15,19 @@ module Garnet::Audio
 
   record SendTrack, from_bus : Bus, to_bus : Bus, gain : Float32, pre_fader : Bool = false
 
+  # A subscription to one bus. Keep the handle to detach it with Mixer#remove_tap.
+  class BusTap
+    getter bus : Bus
+    getter? pre_fader : Bool
+
+    def initialize(@bus : Bus, @pre_fader : Bool, @listener : Proc(Slice(Float32), UInt64, Nil))
+    end
+
+    def deliver(samples : Slice(Float32), clock : UInt64) : Nil
+      @listener.call(Slice.new(samples.to_unsafe, samples.size, read_only: true), clock)
+    end
+  end
+
   enum CompletionKind
     Finished
     Stopped
@@ -82,6 +95,14 @@ module Garnet::Audio
       getter sends = [] of SendRoute
       getter detectors = [] of Int32
       property duck : Ducker?
+      getter taps = [] of BusTap
+
+      def notify_taps(samples, clock, *, pre_fader)
+        return if taps.empty? || samples.empty?
+        taps.each do |tap|
+          tap.deliver(samples, clock) if tap.pre_fader? == pre_fader
+        end
+      end
 
       # Audio and control edges both determine processing order.
       def each_target(&)
@@ -987,6 +1008,7 @@ module Garnet::Audio
       end
       @voices.each_value { |state| close_voice_state(state) }
       @voices.clear
+      @buses.each(&.taps.clear)
       @events.clear
     end
 
@@ -1107,6 +1129,25 @@ module Garnet::Audio
       check_owner
       check_bus(bus)
       @buses[bus.index].effects
+    end
+
+    # Observe read-only interleaved stereo samples and their first frame on
+    # the mixer clock. Both positions follow inserts and ducking. Post-fader
+    # is before routing to the parent and before master output clipping.
+    # The slice is valid only during this callback. A render can deliver
+    # several segments. Do not block, raise or modify the mixer here.
+    def tap_bus(bus : Bus, *, pre_fader : Bool = false, &listener : Slice(Float32), UInt64 ->) : BusTap
+      check_owner
+      check_bus(bus)
+      tap = BusTap.new(bus, pre_fader, listener)
+      @buses[bus.index].taps << tap
+      tap
+    end
+
+    def remove_tap(tap : BusTap) : Nil
+      check_owner
+      check_bus(tap.bus)
+      @buses[tap.bus.index].taps.delete(tap)
     end
 
     # Peak and RMS meter levels captured on *bus* during the latest `#render`.
@@ -1387,8 +1428,10 @@ module Garnet::Audio
         buf = bus_slices[bus_idx]
         group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators, rendered) }
         group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
+        group.notify_taps(buf, @sample_clock, pre_fader: true)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)
+        group.notify_taps(buf, @sample_clock, pre_fader: false)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: false)
         group.meter = measure_meter(buf, frames, group.meter, rendered)
         if bus_idx == 0
