@@ -838,6 +838,31 @@ input drivers, invalid ports and invalid settings even in disconnected branches.
 To render offline use `Headless` or pass a fresh `PatchSource` to
 `Mixer#play_source` for each voice.
 
+#### Trim a patch clip and release its loop
+
+Clip nodes can use a slice of a longer recording. Set absolute times in
+seconds, measured from the start of the file before applying speed. The
+runtime rounds to the nearest decoded frame. Starts are inclusive and ends
+are exclusive. These settings leave the source recording unchanged.
+
+```json
+{"type":"clip","properties":{"clip":"pluck.wav","start_time":0.05,"end_time":2.1,
+ "loop":1,"loop_start":0.4,"loop_end":1.6}}
+```
+
+The first pass starts at 0.05 seconds. Each wrap goes back to 0.4, skipping
+the attack. Send a trigger to `release` to stop wrapping and hear the rest
+through 2.1 seconds. A new `trigger` restarts the attack and rearms the loop.
+A release on the wrap frame takes the tail. A simultaneous stop silences
+the clip immediately.
+
+Zero or absent trim endpoints mean the start and end of the file. Zero or
+absent loop endpoints inherit the corresponding trim boundaries. Loop
+points must form a nonempty range within the trim. With looping off, only
+the trim affects playback. PCM and streamed playback both interpolate
+across the loop seam. A shorter file ends at EOF, and an unreachable start
+or active loop point fails playback.
+
 #### Chain clips on playback events
 
 Connect one clip's `finished` port to the next clip's `trigger` to make
