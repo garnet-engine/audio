@@ -52,6 +52,26 @@ ensure
 end
 ```
 
+To record a single bus while hearing the full mix, attach a tap on the mixer
+owner thread. Each callback receives read-only interleaved stereo samples and
+the absolute mixer frame of the first sample. Copy what you need into a
+bounded buffer before returning. The mixer reuses the slice and can deliver
+several segments in one render, including silence. Keep callbacks short.
+Do not perform I/O, raise exceptions or modify the mixer inside them.
+
+```crystal
+tap = mixer.tap_bus(music) do |samples, first_frame|
+  # Copy samples into your recording buffer here.
+end
+# Render or pump as usual, then detach on the owner thread.
+mixer.remove_tap(tap)
+```
+
+Both positions include inserts and sidechain ducking. The default captures
+the bus after its own fader, before parent processing and master clipping.
+Use `pre_fader: true` to ignore the bus's gain automation. Multiple taps can
+observe the same bus independently. Closing the mixer removes them all.
+
 Use `Mixer#play_stream(path, bus: music, loop: true)` for long WAV, AIFF, CAF,
 FLAC, MP3, Ogg Vorbis, Opus, AAC, or M4A files, or pass a `Garnet::Content::Source` instead of a path. A
 `FileSource` is checked against its revision and then streamed from its path;
