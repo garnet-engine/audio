@@ -938,6 +938,43 @@ input drivers, invalid ports and invalid settings even in disconnected branches.
 To render offline use `Headless` or pass a fresh `PatchSource` to
 `Mixer#play_source` for each voice.
 
+#### Route events inside a patch
+
+For footsteps, connect one gameplay `trigger` to `trigger_shuffle.trigger`,
+set `steps` to the number of clips, then wire `a`, `b`, `c` and so on to
+each clip's trigger input. Mix the clips together. Each footstep plays
+one variation. Use `trigger_sequence` for a fixed order or drive its
+trigger with `trigger_repeat` for a rhythmic pattern.
+
+Each router has a numeric `out` and separate trigger ports. A pulse
+reaches all connected inputs on the same sample. A control supplied as
+a stereo signal uses its left channel.
+
+| Node | Behavior |
+| --- | --- |
+| `threshold` | Starts low. Fires `rise` when `signal` reaches or exceeds `threshold`, even on the first sample. Fires `fall` when it drops strictly below `threshold` minus `hysteresis`. The held output is 1 while high and 0 while low. |
+| `trigger_branch` | Each `trigger` fires `yes` if `condition` is at least 0.5 or `no` otherwise. The output holds the last decision as 1 or 0. |
+| `trigger_sequence` | Each `trigger` fires the next letter from `a` through the selected number of steps, then the sequence repeats. |
+| `trigger_shuffle` | Each `trigger` draws one unused letter. Every letter plays once per cycle. With two or more choices, consecutive cycles never repeat the same letter at their boundary. |
+
+Sequence and shuffle wait for a hit. They hold the chosen step number
+(1–8) on `out`, or 0 before the first hit. Both fire `done` together
+with the final letter of each cycle. Connecting `done` to Output's
+`finish` ends the voice **before** that sample plays. To hear a final
+clip through its tail, use the clip's `finished` event instead.
+
+- `steps` defaults to 4. At each hit, the router clamps it to 1–8 and
+  rounds to the nearest integer, with ties to even. A change in count
+  starts a fresh cycle.
+- `reset` clears the selection and discards the current cycle. If a hit
+  arrives on the same sample, reset runs first. Shuffle continues its
+  random stream across resets. Replaying a voice with the same patch
+  seed, qualified node ID and events reproduces the order. Changing
+  a sibling's hits or adding noise leaves that order alone.
+- For example, inspect `source.trigger_state("feet.done")` for a router
+  called `feet`, or probe `feet.a` for a pulse trace and `feet` for the
+  selected step number.
+
 #### Drive pitch and loudness together
 
 Fan out the same parameter to several inputs to give gameplay one control

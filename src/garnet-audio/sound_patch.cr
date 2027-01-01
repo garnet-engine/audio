@@ -13,6 +13,8 @@ module Garnet::Audio
     end
   end
 
+  PATCH_ROUTE_STEPS = {"a", "b", "c", "d", "e", "f", "g", "h"}
+
   enum PatchOp
     Parameter
     Subpatch
@@ -43,6 +45,24 @@ module Garnet::Audio
     NoteToFrequency
     SemitonesToRatio
     DbToGain
+    Threshold
+    TriggerBranch
+    TriggerSequence
+    TriggerShuffle
+
+    # Routers hold a numeric output alongside their named trigger outputs.
+    def routing?
+      threshold? || trigger_branch? || trigger_sequence? || trigger_shuffle?
+    end
+
+    def route_ports
+      case self
+      when .threshold?                           then %w[rise fall]
+      when .trigger_branch?                      then %w[yes no]
+      when .trigger_sequence?, .trigger_shuffle? then PATCH_ROUTE_STEPS.to_a << "done"
+      else                                            [] of String
+      end
+    end
 
     def event?
       trigger? || trigger_repeat? || trigger_delay? || trigger_merge?
@@ -52,7 +72,7 @@ module Garnet::Audio
       event? ? "trigger" : "signal"
     end
 
-    # Clips and envelopes produce signals and timing events. The editor and
+    # Clips, envelopes and routers produce signals and timing events. The editor and
     # compiler use the same names and types for all source ports.
     def output_ports : Hash(String, String)
       return {} of String => String if output?
@@ -65,12 +85,14 @@ module Garnet::Audio
         ports["peak"] = "trigger"
         ports["sustained"] = "trigger"
         ports["finished"] = "trigger"
+      elsif routing?
+        route_ports.each { |port| ports[port] = "trigger" }
       end
       ports
     end
 
     def category : String
-      return "Trigger" if event?
+      return "Trigger" if event? || routing?
       case self
       when .parameter?, .lfo?, .envelope?, .adsr?, .smooth?, .sample_hold? then "Control"
       when .sine?, .triangle?, .pulse?, .noise?, .clip?                    then "Source"
@@ -94,6 +116,12 @@ module Garnet::Audio
         [PatchPin.event, PatchPin.event("cancel"), PatchPin.new("delay", 0.25, 0.0, 60.0, 0.001)]
       in .trigger_merge?
         [PatchPin.event("a"), PatchPin.event("b")]
+      in .threshold?
+        [control("signal"), control("threshold", 0.5), PatchPin.new("hysteresis", 0.0, 0.0, 20000.0)]
+      in .trigger_branch?
+        [PatchPin.event, PatchPin.new("condition", 0.0, 0.0, 1.0)]
+      in .trigger_sequence?, .trigger_shuffle?
+        [PatchPin.event, PatchPin.event("reset"), PatchPin.new("steps", 4.0, 1.0, PATCH_ROUTE_STEPS.size.to_f64, 1.0)]
       in .parameter?
         [PatchPin.new("value", 0.5, -20000.0, 20000.0, connect: false),
          PatchPin.new("minimum", 0.0, -20000.0, 20000.0, connect: false),

@@ -95,6 +95,59 @@ module Garnet::Audio
       end
     end
 
+    # Port and shuffle storage is allocated once per router per voice.
+    private class Routing
+      @pulses : Array(Pulse)
+      @random : Random?
+      @order = Array(Int32).new(PATCH_ROUTE_STEPS.size) { |i| i }
+      @length = 0
+      @cursor = 0
+      @previous = -1
+
+      def initialize(node, events, seed : Int64)
+        @pulses = node.op.route_ports.map { |port| events["#{node.id}.#{port}"] = Pulse.new }
+        if node.op.trigger_shuffle?
+          # Keep each instance independent of noise, graph order and sibling hits.
+          stream = seed.to_u64!
+          node.id.each_byte { |byte| stream = stream &* 257_u64 &+ byte }
+          @random = Random.new(stream)
+        end
+      end
+
+      def switch(frame, high)
+        @pulses[high ? 0 : 1].fire(frame)
+        high ? 1.0 : 0.0
+      end
+
+      def reset
+        @length = @cursor = 0
+        @previous = -1
+      end
+
+      def advance(frame, steps)
+        length = steps.clamp(1.0, @order.size.to_f64).round.to_i
+        if length != @length || @cursor == @length
+          @cursor = 0
+          @length = length
+          @random.try { |random| shuffle(random) }
+        end
+        @previous = @order[@cursor]
+        @pulses[@previous].fire(frame)
+        @cursor += 1
+        @pulses.last.fire(frame) if @cursor == @length
+        (@previous + 1).to_f64
+      end
+
+      private def shuffle(random)
+        @length.times { |i| @order[i] = i }
+        (@length - 1).downto(1) { |i| @order.swap(i, random.rand(i + 1)) }
+        # A fresh bag can start with the previous bag's final choice.
+        if @length > 1 && @order[0] == @previous
+          @order.swap(0, 1 + random.rand(@length - 1))
+        end
+      end
+    end
+
     private class Unit
       getter left = 0.0
       getter right = 0.0
@@ -119,9 +172,10 @@ module Garnet::Audio
       @looped : Pulse?
       @stopped : Pulse?
       @adsr : Adsr?
+      @routing : Routing?
       @playing = false
 
-      def initialize(@node : PatchNode, units : Array(Unit), clips, streams, events)
+      def initialize(@node : PatchNode, units : Array(Unit), clips, streams, events, seed)
         @input = @node.inputs.map { |index| index < 0 ? nil : units[index] }
         @event_inputs = @input.map_with_index do |source, index|
           next unless source
@@ -133,6 +187,7 @@ module Garnet::Audio
         @hits = Array(Int64).new(MAX_HITS) if @node.live_trigger?
         @pulse = events[@node.id] = Pulse.new if @node.op.event?
         @adsr = Adsr.new(@node.id, events) if @node.op.adsr?
+        @routing = Routing.new(@node, events, seed) if @node.op.routing?
         if name = @node.clip
           @finished = events["#{@node.id}.finished"] = Pulse.new
           @looped = events["#{@node.id}.looped"] = Pulse.new
@@ -219,8 +274,12 @@ module Garnet::Audio
 
       def step(frame, rate, rng)
         op = @node.op
+        if route = @routing
+          step_route(route, op, frame)
+          return
+        end
         case op
-        when .trigger?, .trigger_merge?, .trigger_delay?, .trigger_repeat?
+        when .event?
           fire(op, frame, rate)
         when .parameter?
           step_parameter
@@ -229,15 +288,36 @@ module Garnet::Audio
         when .noise?
           @left = @right = rng.rand * 2.0 - 1.0
         when .envelope?
-          @started = frame if event(2, frame)
-          return if @input[2] && !@started
-          @left = @right = envelope((frame - (@started || 0_i64)) / rate)
+          step_envelope(frame, rate)
         when .adsr?
           step_adsr(frame, rate)
         when .clip?
           sample_clip(frame, rate)
         else
           step_stereo(op, frame, rate)
+        end
+      end
+
+      private def step_envelope(frame, rate)
+        @started = frame if event(2, frame)
+        return if @input[2] && !@started
+        @left = @right = envelope((frame - (@started || 0_i64)) / rate)
+      end
+
+      private def step_route(route, op, frame)
+        if op.threshold?
+          open = @left == 1.0
+          boundary = open ? input(1) - input(2).clamp(0.0, 20000.0) : input(1)
+          high = input(0) >= boundary
+          @left = @right = route.switch(frame, high) if high != open
+        elsif op.trigger_branch?
+          @left = @right = route.switch(frame, input(1) >= 0.5) if event(0, frame)
+        else
+          if event(1, frame)
+            route.reset
+            @left = @right = 0.0
+          end
+          @left = @right = route.advance(frame, input(2)) if event(0, frame)
         end
       end
 
@@ -446,9 +526,9 @@ module Garnet::Audio
     def initialize(@patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
                    *, streams : Hash(String, MusicStream) = {} of String => MusicStream,
                    preset : (String | PatchPreset)? = nil)
-      @rng = Random.new(@patch.seed)
+      @rng = Random.new(@patch.seed.to_u64!)
       @patch.program.each do |node|
-        unit = Unit.new(node, @units, clips, streams, @events)
+        unit = Unit.new(node, @units, clips, streams, @events, @patch.seed)
         @triggers[node.id] = unit if node.live_trigger?
         @parameters[node.id] = unit if node.live_parameter?
         unit.stream.try { |stream| @streams << stream }
@@ -457,7 +537,7 @@ module Garnet::Audio
       # Preserve the ability to set disconnected top-level defaults.
       (@patch.output + 1...@patch.nodes.size).each do |index|
         node = @patch.nodes[index]
-        @parameters[node.id] = Unit.new(node, @units, clips, streams, @events) if node.op.parameter?
+        @parameters[node.id] = Unit.new(node, @units, clips, streams, @events, @patch.seed) if node.op.parameter?
       end
       apply_preset(preset.is_a?(String) ? @patch.preset(preset) : preset) if preset
     end
