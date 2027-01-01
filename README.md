@@ -816,6 +816,38 @@ number of streamed nodes and `stream_buffer_bytes` for their allocated PCM
 buffers. The mixer closes its sources automatically. When calling `render`
 directly, close the source if you stop early.
 
+#### Inspect a signal during rendering
+
+Use a probe on the thread that owns a `PatchSource`. Attach it before
+rendering or switch nodes between blocks. A probe reads the running graph
+without changing its connections, evaluating a second voice or routing
+the signal to the speakers.
+
+```crystal
+source = Garnet::Audio::PatchSource.new(patch)
+trace = source.probe("pitch", capacity: 4800)
+source.render(Slice(Float32).new(960), 48000)
+trace.size.times do |i|
+  left, right = trace[i]
+  puts({trace.first_frame + i, left, right})
+end
+source.clear_probe
+source.close
+```
+
+Pass an active node ID, a subpatch instance for its output, or a
+qualified path such as `bell.pitch` or `clip.finished`. Triggers appear
+as one on both channels on the exact firing frame, zero otherwise.
+The terminating trigger can occur one frame beyond the last audible
+sample. Signal values retain their native range, including control
+values above one. Disconnected nodes are unavailable.
+
+The buffer holds the latest 4,096 frames by default, up to 65,536.
+Index zero is the oldest retained frame. Read `sample_rate` after
+rendering. Set `trace.paused = true` to hold the display while playback
+continues. Resuming after a gap starts a fresh trace. Replacing or
+clearing a probe leaves its last samples readable.
+
 #### Play a Workshop preset
 
 Select a variation by its saved name with `preset:`. This plays the

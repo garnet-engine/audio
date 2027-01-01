@@ -48,6 +48,72 @@ module SoundPatchSpec
       JSON
   end
 
+  describe A::PatchProbe do
+    it "follows live ramps across blocks, wraps and resumes on the correct frame" do
+      source = A::PatchSource.new(A::SoundPatch.from_json(tree))
+      render(source, 3)
+      trace = source.probe("level", capacity: 3)
+      source.parameter("level", 0.75, 4)
+      render(source, 1)
+      render(source, 3)
+      trace.sample_rate.should eq(48000)
+      trace.size.should eq(3)
+      trace.first_frame.should eq(4)
+      trace[0].should eq({0.5, 0.5})
+      trace[2].should eq({0.75, 0.75})
+      expect_raises(IndexError) { trace[3] }
+      expect_raises(IndexError) { trace[-1] }
+      trace.paused = true
+      render(source, 8)
+      trace.first_frame.should eq(4)
+      trace.paused = false
+      render(source, 1)
+      trace.first_frame.should eq(15)
+      trace.size.should eq(1)
+      source.clear_probe
+      render(source, 1)
+      trace.size.should eq(1)
+      source.probe.should be_nil
+    end
+
+    it "resolves instance outputs and qualified triggers without changing audio" do
+      patch = A::SoundPatch.from_json(layered)
+      source = A::PatchSource.new(patch)
+      reference = A::PatchSource.new(patch)
+      [source, reference].each do |voice|
+        voice.trigger("first.hit", at_frame: 1_i64)
+        voice.trigger("first.hit", at_frame: 2_i64)
+        voice.trigger("second.hit", at_frame: 3_i64)
+      end
+      events = source.probe("first.hit")
+      events.event?.should be_true
+      a = render(source, 3)
+      events[0].should eq({0.0, 0.0})
+      events[1].should eq({1.0, 1.0})
+      events[2].should eq({1.0, 1.0})
+      instance = source.probe("second")
+      instance.event?.should be_false
+      b = render(source, 7)
+      instance[0].should eq({0.25, 0.25})
+      events.size.should eq(3)
+      a.to_a.concat(b).should eq(render(reference, 10).to_a)
+    end
+
+    it "rejects inactive paths and invalid capacities without displacing the current probe" do
+      doc = tree
+      doc["nodes"].as_h["unused"] = JSON.parse(%({"type":"sine"}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      trace = source.probe("out", capacity: 1)
+      expect_raises(ArgumentError) { source.probe("unused") }
+      expect_raises(ArgumentError) { source.probe("missing") }
+      expect_raises(ArgumentError) { source.probe("tone", capacity: 0) }
+      expect_raises(ArgumentError) { source.probe("tone", capacity: 65537) }
+      render(source, 7)
+      trace.first_frame.should eq(6)
+      trace[0].should eq({0.25, 0.25})
+    end
+  end
+
   describe "Reusable patch nodes" do
     it "shares one definition while keeping independent triggers, overrides and voice state" do
       patch = A::SoundPatch.from_json(layered)

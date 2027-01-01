@@ -38,6 +38,21 @@ module PatchEventsSpec
   end
 
   describe A::PatchSource do
+    it "captures individual clip channels and the exact pulse that ends playback" do
+      sounds = clips
+      sounds["a"] = A::Sound.new(Slice[0.25_f32, -0.5_f32, 0_f32, 0_f32])
+      source = A::PatchSource.new(A::SoundPatch.from_json(chain), sounds)
+      signal = source.probe("lead")
+      render(source, 1)
+      signal[0].should eq({0.25, -0.5})
+      pulse = source.probe("tail.finished")
+      render(source, 20).size.should eq(3)
+      pulse.size.should eq(4)
+      pulse.first_frame.should eq(1)
+      pulse[3].should eq({1.0, 1.0})
+      source.finished?.should be_true
+    end
+
     it "chains a pitched clip and releases the voice on the first frame after the tail" do
       doc = chain(speed: 0.75)
       patch = A::SoundPatch.from_json(doc)
