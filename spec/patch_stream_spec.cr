@@ -60,6 +60,39 @@ module PatchStreamSpec
   end
 
   describe A::PatchSource do
+    it "matches manual speed ramps and retriggers on streamed clips and closes at the preset boundary" do
+      sample do |path|
+        graph = patch
+        data = JSON.parse(<<-JSON)
+          {"frames":9001,"parameters":{"speed":1},"stream_all":true,"hits":{"hit":[11,4200]},
+           "curves":{"speed":[{"frame":4200,"value":2,"step":false},{"frame":4201,"value":0.5,"step":true}]}}
+          JSON
+        plan = A::PatchPreset.from_json(graph, data)
+        plan.stream_all?.should be_true
+        source = A::PatchSource.new(graph, preset: plan, streams: {"sample" => A::MusicStream.new(path)})
+        pcm = File.open(path, "rb") { |io| A::Sound.decode(io) }
+        reference = A::PatchSource.new(graph, {"sample" => pcm})
+        reference.trigger("hit", at_frame: 11_i64)
+        reference.trigger("hit", at_frame: 4200_i64)
+        expected = Slice(Float32).new(9001 * 2)
+        reference.parameter("speed", 1.0)
+        reference.render(expected[0, 2], 48000)
+        reference.parameter("speed", 2.0, 4200)
+        reference.render(expected[2, 8400], 48000)
+        reference.parameter("speed", 0.5)
+        reference.render(expected[8402..], 48000)
+        actual = Slice(Float32).new(9200 * 2)
+        source.render(actual[0, 8192], 48000).should eq(4096)
+        source.stream_buffer_bytes.should be > 0
+        source.render(actual[8192..], 48000).should eq(4905)
+        source.stream_buffer_bytes.should eq(0)
+        source.finished?.should be_true
+        (actual[0, expected.size] == expected).should be_true
+      ensure
+        source.try(&.close)
+      end
+    end
+
     it "matches resident PCM across fractional refills, wraparound, speed ramps and independent retriggers" do
       sample { |path| compare(path, patch) }
       sample(4096, 24000) { |path| compare(path, patch) }

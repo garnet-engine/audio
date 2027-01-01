@@ -184,8 +184,11 @@ module Garnet::Audio
     # Instantiate a private source before transferring it to the mixer.
     def play_patch(patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
                    *, parameters : Hash(String, Float64) = {} of String => Float64,
-                   streams : Hash(String, MusicStream) = {} of String => MusicStream) : Cue
-      source = PatchSource.new(patch, clips, streams: streams)
+                   streams : Hash(String, MusicStream) = {} of String => MusicStream,
+                   preset : (String | PatchPreset)? = nil) : Cue
+      plan = preset.is_a?(String) ? patch.preset(preset, @sample_rate) : preset
+      raise ArgumentError.new("Patch preset sample rate mismatch") if plan && plan.sample_rate != @sample_rate
+      source = PatchSource.new(patch, clips, streams: streams, preset: plan)
       parameters.each { |name, value| source.parameter(name, value) }
       cue = next_cue
       send(&.patch_cue(cue, source))

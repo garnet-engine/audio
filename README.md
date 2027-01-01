@@ -816,6 +816,41 @@ number of streamed nodes and `stream_buffer_bytes` for their allocated PCM
 buffers. The mixer closes its sources automatically. When calling `render`
 directly, close the source if you stop early.
 
+#### Play a Workshop preset
+
+Select a variation by its saved name with `preset:`. This plays the
+current graph with the preset's starting values, automation curves, trigger
+hits and length limit. Pass the same clip maps as for ordinary playback.
+Omit `preset:` for the patch defaults.
+
+```crystal
+# After using Keep as preset in Workshop and saving the patch
+cue = output.play_patch(patch, preset: "Performance 1")
+
+# Prepare a frequently used variation once, then reuse it across voices
+plan = patch.preset("Performance 1", output.sample_rate)
+other = output.play_patch(patch, preset: plan, parameters: {"pitch" => 220.0})
+```
+
+Use `patch.preset_names` to discover saved names. Only the requested
+variation is validated. An unknown name, a removed control or an invalid
+key raises `ArgumentError` before queuing a cue. A prepared plan belongs
+to one patch instance and mixer rate. `plan.stream_all?` reports Workshop's
+loading preference. The game still controls which clips it supplies as
+streams or decoded PCM.
+
+- Explicit starting parameters override preset defaults and frame-zero
+  keys. Gameplay can still change a running cue. The next scheduled step
+  or ramp on that control takes over when it starts.
+- Each cue has its own clock. An Output finish event can end it early.
+  Trigger hits share the per-input queue with gameplay triggers.
+- Workshop times are in 48 kHz frames. At other rates, deadlines round to
+  the nearest mixer frame within the preset. If keys coincide, the last
+  one wins. Coincident hits on one trigger fire once.
+- For offline playback use `PatchSource.new(patch, preset: plan)`.
+  A name passed directly to `PatchSource` uses 48 kHz. Render at the
+  plan's sample rate.
+
 #### Fire events inside a patch
 
 Connect a `trigger` node's `out` to the `trigger` input of a clip or

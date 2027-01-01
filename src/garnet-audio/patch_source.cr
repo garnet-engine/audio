@@ -1,5 +1,6 @@
 require "./sound_patch"
 require "./patch_stream"
+require "./patch_preset"
 
 module Garnet::Audio
   # Each voice owns its phase, random stream, filters and control ramps.
@@ -378,9 +379,15 @@ module Garnet::Audio
     @rng : Random
     @streams = [] of ClipStream
     @stream_rate : Int32?
+    private record Move, frame : Int32, unit : Unit, value : Float64, ramp : Int32
+    @moves : Array(Move)?
+    @next_move = -1
+    @preset_rate : Int32?
+    @preset_limit : Int32?
 
     def initialize(@patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
-                   *, streams : Hash(String, MusicStream) = {} of String => MusicStream)
+                   *, streams : Hash(String, MusicStream) = {} of String => MusicStream,
+                   preset : (String | PatchPreset)? = nil)
       @rng = Random.new(@patch.seed)
       @patch.program.each do |node|
         unit = Unit.new(node, @units, clips, streams, @events)
@@ -393,6 +400,36 @@ module Garnet::Audio
       (@patch.output + 1...@patch.nodes.size).each do |index|
         node = @patch.nodes[index]
         @parameters[node.id] = Unit.new(node, @units, clips, streams, @events) if node.op.parameter?
+      end
+      apply_preset(preset.is_a?(String) ? @patch.preset(preset) : preset) if preset
+    end
+
+    private def apply_preset(preset)
+      raise ArgumentError.new("Preset belongs to another sound patch") unless preset.patch.same?(@patch)
+      @preset_rate = preset.sample_rate
+      @preset_limit = preset.frames
+      moves = [] of Move
+      preset.each_move do |frame, name, value, ramp|
+        unit = @parameters[name]
+        if frame.zero?
+          unit.set(value, 0)
+        else
+          moves << Move.new(frame, unit, value, ramp)
+        end
+      end
+      preset.each_hit { |name, frame| trigger(name, at_frame: frame.to_i64) }
+      @moves = moves.reverse!
+      @next_move = moves.last?.try(&.frame) || -1
+    end
+
+    # Bound to this voice before playback. No allocation or control lookup
+    # on the mixer thread, including simultaneous starts on multiple lanes.
+    private def apply_moves
+      moves = @moves || return
+      while @frame == @next_move
+        move = moves.pop
+        move.unit.set(move.value, move.ramp)
+        @next_move = moves.last?.try(&.frame) || -1
       end
     end
 
@@ -440,18 +477,28 @@ module Garnet::Audio
       @stream_rate = rate
     end
 
+    private def frame_limit(sample_rate)
+      if rate = @preset_rate
+        raise ArgumentError.new("Patch preset sample rate mismatch") unless rate == sample_rate
+        @preset_limit
+      elsif @patch.duration > 0
+        (@patch.duration * sample_rate).round.to_i64
+      end
+    end
+
     def render(output : Slice(Float32), sample_rate : Int32) : Int32
       Audio.check_rate(sample_rate)
       raise ArgumentError.new("Expected stereo samples") if output.size.odd?
       return 0 if @finished || output.empty?
+      limit = frame_limit(sample_rate)
       prepare_streams(sample_rate) unless @streams.empty?
       count = output.size // 2
-      limit = (@patch.duration * sample_rate).round.to_i64
-      if @patch.duration > 0
+      if limit
         count = {count, limit - @frame}.min.clamp(0, count).to_i
       end
       last = @units.last
       count.times do |i|
+        apply_moves if @frame == @next_move
         @units.each(&.step(@frame, sample_rate, @rng))
         # Like duration, only the outer Output controls the voice lifetime.
         if last.finish?(@frame)
@@ -462,7 +509,7 @@ module Garnet::Audio
         output[i * 2 + 1] = last.right.to_f32
         @frame += 1
       end
-      close if @patch.duration > 0 && @frame >= limit
+      close if limit && @frame >= limit
       count
     rescue ex
       close
