@@ -237,9 +237,66 @@ module Garnet::Audio
         when .clip?
           sample_clip(frame, rate)
         else
+          step_stereo(op, frame, rate)
+        end
+      end
+
+      private def step_stereo(op, frame, rate)
+        case op
+        when .sample_hold?
+          if frame.zero? || event(1, frame)
+            @left = input(0)
+            @right = input(0, true)
+          end
+        when .smooth?
+          @left = smooth(@left, false, frame, rate)
+          @right = smooth(@right, true, frame, rate)
+        when .map_range?, .quantize?, .note_to_frequency?, .semitones_to_ratio?, .db_to_gain?
+          @left = convert(op, false)
+          @right = convert(op, true)
+        else
           @left = process(op, false, rate)
           @right = process(op, true, rate)
         end
+      end
+
+      private def smooth(previous, right, frame, rate)
+        target = input(0, right)
+        return target if frame.zero? || target == previous
+        seconds = input(target > previous ? 1 : 2, right).clamp(0.0, 10.0)
+        return target if seconds.zero?
+        target + (previous - target) * ::Math.exp(-1.0 / (seconds * rate))
+      end
+
+      private def convert(op, right)
+        value = input(0, right)
+        case op
+        when .map_range?
+          map_range(value, right)
+        when .quantize?
+          step = input(1, right).clamp(0.0, 20000.0)
+          return value if step < 1e-9
+          origin = input(2, right)
+          origin + ((value - origin) / step).round * step
+        when .note_to_frequency?
+          input(1, right).clamp(400.0, 480.0) * (2.0 ** ((value.clamp(0.0, 127.0) - 69.0) / 12.0))
+        when .semitones_to_ratio?
+          2.0 ** (value.clamp(-48.0, 48.0) / 12.0)
+        else
+          VolumeControl.db_to_linear(value.clamp(-120.0, 24.0)).to_f64
+        end
+      end
+
+      private def map_range(value, right)
+        low = input(1, right)
+        high = input(2, right)
+        start = input(3, right)
+        # Modulated endpoints can cross or coincide on a single frame.
+        return start if high == low
+        progress = ((value - low) / (high - low)).clamp(0.0, 1.0)
+        curve = input(5, right).clamp(0.1, 8.0)
+        progress = progress ** curve unless curve == 1.0
+        start + (input(4, right) - start) * progress
       end
 
       private def step_adsr(frame, rate)
