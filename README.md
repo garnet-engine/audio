@@ -392,6 +392,19 @@ the mixer thread.
   rate (default 48 kHz). Bypass reads 0 dB. Each stage floors nulls at
   −150 dB. Use a separate instance for UI queries while the mixer renders.
   Read per-bus peak and RMS levels after each block with `mixer.meter(bus)`.
+- **Bus solo.** Call `mixer.solo([room])` to isolate an effects return, or
+  pass several bus handles to hear the union of their signal paths. Only
+  parent and send routes through a selected bus contribute. Voices on
+  downstream buses, including master, stay silent unless they also feed a
+  selected bus. Soloing master includes the entire mix. Clear the selection
+  with `mixer.solo([] of Garnet::Audio::Bus)`.
+  Playback clocks, effect processing and automation continue. Existing
+  tails on shared returns may still ring out. Sidechains alone never open
+  a path. Excluded buses supply silence to their detectors.
+  `mixer.solo_path(bus)` reports `:open` without a selection, `:solo`
+  for selected buses, `:source` upstream, `:return` downstream, `:through`
+  between selections and `:excluded` elsewhere. Roles reflect routing,
+  regardless of fader levels. Changes to routing refresh them automatically.
 - **Dynamics monitoring.** On a `Compressor`, `LookaheadCompressor` or their
   limiter presets, `output_db(input_db)` predicts settled output including
   makeup gain. These are finite-ratio processors. Attack and release affect

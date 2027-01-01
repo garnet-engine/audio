@@ -20,8 +20,9 @@ module Garnet::Audio
       private def weight(group, buses)
         downstream = group.parent < 0 ? 1_f32 : buses[group.parent].clip_weight
         fader = group.gain_param.automated? ? 1_f32 : group.gain
-        level = downstream * fader
+        level = group.parent < 0 || group.routes_to?(buses[group.parent]) ? downstream * fader : 0_f32
         group.sends.each do |route|
+          next unless group.routes_to?(buses[route.target])
           send_gain = route.gain_param.automated? ? 1_f32 : route.gain
           send_gain *= fader unless route.pre_fader?
           level = {level, send_gain * buses[route.target].clip_weight}.max

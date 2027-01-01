@@ -90,6 +90,9 @@ module Garnet::Audio
       getter parent : Int32
       property clip_priority : Int32
       property clip_weight = 1_f32
+      property? soloed = false
+      property? solo_input = true
+      property? solo_output = true
       getter gain_param : Parameter
       getter effects = [] of Effect
       getter sends = [] of SendRoute
@@ -104,10 +107,19 @@ module Garnet::Audio
         end
       end
 
-      # Audio and control edges both determine processing order.
-      def each_target(&)
+      # A route is open if it has passed through a solo or will reach one.
+      def routes_to?(target)
+        @solo_output || target.solo_input?
+      end
+
+      def each_audio_target(&)
         yield @parent if @parent >= 0
         @sends.each { |route| yield route.target }
+      end
+
+      # Audio and control edges both determine processing order.
+      def each_target(&)
+        each_audio_target { |target| yield target }
         @detectors.each { |target| yield target }
       end
 
@@ -664,6 +676,7 @@ module Garnet::Audio
     @owner = Thread.current
     @buses = [Group.new(-1, 1_f32)]
     @bus_order = [0]
+    @solo_active = false
     @voices = {} of Voice => VoiceState
     @clocks = {} of ClockId => Clock
     @modulators = {} of ModulatorId => Modulator
@@ -694,6 +707,47 @@ module Garnet::Audio
       @buses << Group.new(parent.index, gain, clip_priority)
       rebuild_bus_order
       Bus.new(@id, @buses.size - 1)
+    end
+
+    # Monitor paths through any selected bus. A solo on an aux return
+    # suppresses the dry route and unrelated voices on downstream buses.
+    # An empty array restores the full mix without changing automation.
+    def solo(buses : Array(Bus)) : Nil
+      check_owner
+      buses.each { |bus| check_bus(bus) }
+      @solo_active = !buses.empty?
+      @buses.each { |group| group.soloed = false }
+      buses.each { |bus| @buses[bus.index].soloed = true }
+      rebuild_solo
+    end
+
+    def solo_path(bus : Bus) : Symbol
+      check_owner
+      check_bus(bus)
+      return :open unless @solo_active
+      group = @buses[bus.index]
+      return :solo if group.soloed?
+      return :through if group.solo_input? && group.solo_output?
+      return :source if group.solo_input?
+      group.solo_output? ? :return : :excluded
+    end
+
+    # Propagate independently in both directions in topological order.
+    # Treating all connected buses alike would reopen parallel dry paths.
+    private def rebuild_solo
+      @buses.each do |group|
+        group.solo_input = group.solo_output = !@solo_active || group.soloed?
+      end
+      return unless @solo_active
+      @bus_order.reverse_each do |index|
+        group = @buses[index]
+        group.each_audio_target { |target| group.solo_input = true if @buses[target].solo_input? }
+      end
+      @bus_order.each do |index|
+        group = @buses[index]
+        next unless group.solo_output?
+        group.each_audio_target { |target| @buses[target].solo_output = true }
+      end
     end
 
     # --- Musical / Beat Clocks ---
@@ -1365,6 +1419,11 @@ module Garnet::Audio
       step_clocks_and_modulators(frames, finish)
       bus_slices = @buses.map(&.ensure_buffer(output.size))
       render_voices(bus_slices, frames, finish)
+      # At this point buffers hold local voices only. Streams and sources
+      # have advanced, but only inputs that can reach a solo may enter DSP.
+      if @solo_active
+        @buses.each_with_index { |group, i| bus_slices[i].fill(0_f32) unless group.solo_input? }
+      end
       process_buses(bus_slices, output, frames, finish, rendered)
       finalize_finished_voices
       output.map! { |sample| sample.clamp(-1_f32, 1_f32) }
@@ -1428,6 +1487,8 @@ module Garnet::Audio
         buf = bus_slices[bus_idx]
         group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators, rendered) }
         group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
+        # A disconnected effect tail must not trigger a sidechain.
+        buf.fill(0_f32) unless group.solo_input? || group.solo_output?
         group.notify_taps(buf, @sample_clock, pre_fader: true)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)
@@ -1436,7 +1497,7 @@ module Garnet::Audio
         group.meter = measure_meter(buf, frames, group.meter, rendered)
         if bus_idx == 0
           output.copy_from(buf)
-        else
+        elsif group.routes_to?(@buses[group.parent])
           parent_buf = bus_slices[group.parent]
           buf.size.times { |idx| parent_buf[idx] += buf[idx] }
         end
@@ -1463,8 +1524,12 @@ module Garnet::Audio
                             frames : Int32, finish : UInt64, *, pre_fader : Bool) : Nil
       group.sends.each do |route|
         next unless route.pre_fader? == pre_fader
-        dest = bus_slices[route.target]
         param = route.gain_param
+        unless group.routes_to?(@buses[route.target])
+          param.advance_silent(frames, @sample_clock, @clocks, @modulators)
+          next
+        end
+        dest = bus_slices[route.target]
         if param.automated?
           frames.times do |frame_idx|
             send_gain = param.sample(frame_idx, @sample_clock + frame_idx.to_u64, @clocks, @modulators).to_f32
@@ -1526,7 +1591,7 @@ module Garnet::Audio
 
     private def mix(state : Playback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
       budget = @clip_budget
-      routed = !budget || @buses[state.bus].clip_weight > 0
+      routed = !budget || (@buses[state.bus].solo_input? && @buses[state.bus].clip_weight > 0)
       return skip_clip(state, offset, frames) if budget && skip_clip?(state, budget, frames, routed)
       phase = state.phase
       limit = state.limit
@@ -1709,6 +1774,7 @@ module Garnet::Audio
       queue = [] of Int32
       (count - 1).downto(0) { |bus_idx| queue << bus_idx if indegree[bus_idx] == 0 }
       @bus_order = sort_buses(queue, indegree, count)
+      rebuild_solo if @solo_active
     end
 
     private def sort_buses(queue : Array(Int32), indegree : Array(Int32), count : Int32) : Array(Int32)
