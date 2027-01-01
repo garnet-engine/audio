@@ -592,37 +592,52 @@ module Garnet::Audio
       @events[name]?.try(&.snapshot)
     end
 
-    getter probe : PatchProbe?
-    @probe_unit : Unit?
-    @probe_event : Pulse?
+    private record Tap, trace : PatchProbe, unit : Unit?, pulse : Pulse? do
+      def capture(frame, rate, finishing)
+        if event = pulse
+          # A finish pulse can be the first frame beyond the audible samples.
+          value = event.last_frame == frame ? 1.0 : 0.0
+          trace.record(frame, rate, value, value)
+        elsif !finishing && (signal = unit)
+          trace.record(frame, rate, signal.left, signal.right)
+        end
+      end
+    end
 
-    # Resolve once between renders. A subpatch's last expanded instruction
-    # is its output. Event ports use the same qualified names as trigger_state.
-    def probe(name : String, *, capacity : Int32 = 4096) : PatchProbe
+    @tap : Tap?
+    @reference_tap : Tap?
+
+    def probe : PatchProbe?
+      @tap.try(&.trace)
+    end
+
+    def reference_probe : PatchProbe?
+      @reference_tap.try(&.trace)
+    end
+
+    # Resolve both taps before replacing either. They read the same rendered
+    # frame, including when the graph contains random or streamed sources.
+    def probe(name : String, *, capacity : Int32 = 4096, reference : String? = nil) : PatchProbe
+      tap = resolve_tap(name, capacity)
+      @reference_tap = reference.try { |id| resolve_tap(id, capacity) }
+      @tap = tap
+      tap.trace
+    end
+
+    # A subpatch's last expanded instruction is its output. Event ports
+    # use the same qualified names as trigger_state.
+    private def resolve_tap(name, capacity)
       pulse = @events[name]?
       unless pulse
         prefix = "#{name}."
         unit = @units.reverse_each.find { |item| item.node.id == name || item.node.id.starts_with?(prefix) }
         raise ArgumentError.new("Unknown or inactive patch signal #{name}") unless unit
       end
-      trace = PatchProbe.new(name, !!pulse, capacity)
-      @probe_unit = unit
-      @probe_event = pulse
-      @probe = trace
+      Tap.new(PatchProbe.new(name, !!pulse, capacity), unit, pulse)
     end
 
     def clear_probe : Nil
-      @probe_unit = @probe_event = @probe = nil
-    end
-
-    private def capture_probe(trace, rate, finishing)
-      if pulse = @probe_event
-        # A finish pulse can be the first frame beyond the audible samples.
-        value = pulse.last_frame == @frame ? 1.0 : 0.0
-        trace.record(@frame, rate, value, value)
-      elsif !finishing && (unit = @probe_unit)
-        trace.record(@frame, rate, unit.left, unit.right)
-      end
+      @tap = @reference_tap = nil
     end
 
     def stream_count : Int32
@@ -673,8 +688,9 @@ module Garnet::Audio
         @units.each(&.step(@frame, sample_rate, @rng))
         # Like duration, only the outer Output controls the voice lifetime.
         finishing = last.finish?(@frame)
-        if trace = @probe
-          capture_probe(trace, sample_rate, finishing)
+        if tap = @tap
+          tap.capture(@frame, sample_rate, finishing)
+          @reference_tap.try(&.capture(@frame, sample_rate, finishing))
         end
         if finishing
           close

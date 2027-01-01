@@ -49,6 +49,53 @@ module SoundPatchSpec
   end
 
   describe A::PatchProbe do
+    it "compares a live subpatch to its mix on one clock and leaves playback untouched" do
+      patch = A::SoundPatch.from_json(layered)
+      source = A::PatchSource.new(patch)
+      plain = A::PatchSource.new(patch)
+      [source, plain].each do |voice|
+        voice.trigger("first.hit", at_frame: 4_i64)
+        voice.trigger("second.hit", at_frame: 5_i64)
+      end
+      pcm = render(source, 2).to_a
+      mix = source.probe("out", reference: "first", capacity: 4)
+      bell = source.reference_probe || raise "Missing reference probe"
+      pcm.concat(render(source, 3).to_a)
+      expect_raises(ArgumentError) { source.probe("second", reference: "missing") }
+      source.probe.should be(mix)
+      source.reference_probe.should be(bell)
+      pcm.concat(render(source, 3).to_a)
+      mix.first_frame.should eq(4)
+      bell.first_frame.should eq(4)
+      bell[0].should eq({0.5, 0.5})
+      mix[0].should eq(bell[0])
+      mix[1][0].should eq(bell[1][0] + 0.25)
+      source.probe("second")
+      source.reference_probe.should be_nil
+      pcm.concat(render(source, 2).to_a)
+      pcm.should eq(render(plain, 10).to_a)
+      bell.first_frame.should eq(4)
+      mix.first_frame.should eq(4)
+    end
+
+    it "records a terminating trigger beside the audio without inventing a final sample" do
+      doc = tree
+      doc["nodes"].as_h["stop"] = JSON.parse(%({"type":"trigger"}))
+      doc["edges"].as_a << JSON.parse(%({"from":["stop","out"],"to":["out","finish"]}))
+      source = A::PatchSource.new(A::SoundPatch.from_json(doc))
+      source.trigger("stop", at_frame: 3_i64)
+      signal = source.probe("out", reference: "stop", capacity: 3)
+      events = source.reference_probe || raise "Missing reference probe"
+      source.render(Slice(Float32).new(16), 48000).should eq(3)
+      signal.first_frame.should eq(0)
+      events.first_frame.should eq(1)
+      events.event?.should be_true
+      events[2].should eq({1.0, 1.0})
+      source.clear_probe
+      source.probe.should be_nil
+      source.reference_probe.should be_nil
+    end
+
     it "follows live ramps across blocks, wraps and resumes on the correct frame" do
       source = A::PatchSource.new(A::SoundPatch.from_json(tree))
       render(source, 3)

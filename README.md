@@ -848,6 +848,23 @@ rendering. Set `trace.paused = true` to hold the display while playback
 continues. Resuming after a gap starts a fresh trace. Replacing or
 clearing a probe leaves its last samples readable.
 
+To inspect two points on the same playback, pass a second path as
+`reference`. Both buffers observe one evaluation of the graph, so a noise
+source or shuffled trigger produces the same choices for both.
+
+```crystal
+mix = source.probe("out", reference: "bell", capacity: 4800)
+bell = source.reference_probe || raise "Missing reference probe"
+source.render(Slice(Float32).new(960), 48000)
+mix.paused = bell.paused = true
+```
+
+Each buffer has its own pause state and the requested capacity. Compare
+samples at the same absolute frame (`first_frame + index`). A terminating
+event can advance the event buffer one frame past a signal buffer.
+An invalid path leaves the current pair intact. Calling `probe` without a
+reference returns to single capture. `clear_probe` releases both taps.
+
 #### Play a Workshop preset
 
 Select a variation by its saved name with `preset:`. This plays the
