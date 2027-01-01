@@ -1,6 +1,7 @@
 require "./sound_patch"
 require "./patch_stream"
 require "./patch_preset"
+require "./patch_probe"
 
 module Garnet::Audio
   # Each voice owns its phase, random stream, filters and control ramps.
@@ -454,6 +455,39 @@ module Garnet::Audio
       @events[name]?.try(&.snapshot)
     end
 
+    getter probe : PatchProbe?
+    @probe_unit : Unit?
+    @probe_event : Pulse?
+
+    # Resolve once between renders. A subpatch's last expanded instruction
+    # is its output. Event ports use the same qualified names as trigger_state.
+    def probe(name : String, *, capacity : Int32 = 4096) : PatchProbe
+      pulse = @events[name]?
+      unless pulse
+        prefix = "#{name}."
+        unit = @units.reverse_each.find { |item| item.node.id == name || item.node.id.starts_with?(prefix) }
+        raise ArgumentError.new("Unknown or inactive patch signal #{name}") unless unit
+      end
+      trace = PatchProbe.new(name, !!pulse, capacity)
+      @probe_unit = unit
+      @probe_event = pulse
+      @probe = trace
+    end
+
+    def clear_probe : Nil
+      @probe_unit = @probe_event = @probe = nil
+    end
+
+    private def capture_probe(trace, rate, finishing)
+      if pulse = @probe_event
+        # A finish pulse can be the first frame beyond the audible samples.
+        value = pulse.last_frame == @frame ? 1.0 : 0.0
+        trace.record(@frame, rate, value, value)
+      elsif !finishing && (unit = @probe_unit)
+        trace.record(@frame, rate, unit.left, unit.right)
+      end
+    end
+
     def stream_count : Int32
       @streams.size
     end
@@ -501,7 +535,11 @@ module Garnet::Audio
         apply_moves if @frame == @next_move
         @units.each(&.step(@frame, sample_rate, @rng))
         # Like duration, only the outer Output controls the voice lifetime.
-        if last.finish?(@frame)
+        finishing = last.finish?(@frame)
+        if trace = @probe
+          capture_probe(trace, sample_rate, finishing)
+        end
+        if finishing
           close
           return i
         end
