@@ -36,6 +36,13 @@ module Garnet::Audio
     Drive
     Pan
     Output
+    MapRange
+    Quantize
+    Smooth
+    SampleHold
+    NoteToFrequency
+    SemitonesToRatio
+    DbToGain
 
     def event?
       trigger? || trigger_repeat? || trigger_delay? || trigger_merge?
@@ -65,11 +72,12 @@ module Garnet::Audio
     def category : String
       return "Trigger" if event?
       case self
-      when .parameter?, .lfo?, .envelope?, .adsr?       then "Control"
-      when .sine?, .triangle?, .pulse?, .noise?, .clip? then "Source"
-      when .add?, .multiply?, .mix?                     then "Math"
-      when .output?                                     then "Output"
-      else                                                   "Process"
+      when .parameter?, .lfo?, .envelope?, .adsr?, .smooth?, .sample_hold? then "Control"
+      when .sine?, .triangle?, .pulse?, .noise?, .clip?                    then "Source"
+      when .add?, .multiply?, .mix?, .map_range?, .quantize?               then "Math"
+      when .note_to_frequency?, .semitones_to_ratio?, .db_to_gain?         then "Convert"
+      when .output?                                                        then "Output"
+      else                                                                      "Process"
       end
     end
 
@@ -113,11 +121,30 @@ module Garnet::Audio
         list = [PatchPin.new("a", 0.0, -20000.0, 20000.0), PatchPin.new("b", multiply? ? 1.0 : 0.0, -20000.0, 20000.0)]
         list << PatchPin.new("blend", 0.5, 0.0, 1.0) if mix?
         list
+      in .map_range?
+        [control("signal"), control("input_min"), control("input_max", 1.0),
+         control("output_min"), control("output_max", 1.0), PatchPin.new("curve", 1.0, 0.1, 8.0)]
+      in .quantize?
+        [control("signal"), PatchPin.new("step", 1.0, 0.0, 20000.0), control("origin")]
+      in .smooth?
+        [control("signal"), PatchPin.new("rise", 0.01, 0.0, 10.0, 0.001), PatchPin.new("fall", 0.01, 0.0, 10.0, 0.001)]
+      in .sample_hold?
+        [control("signal"), PatchPin.event]
+      in .note_to_frequency?
+        [PatchPin.new("note", 69.0, 0.0, 127.0), PatchPin.new("tuning", 440.0, 400.0, 480.0)]
+      in .semitones_to_ratio?
+        [PatchPin.new("semitones", 0.0, -48.0, 48.0)]
+      in .db_to_gain?
+        [PatchPin.new("decibels", 0.0, -120.0, 24.0, 0.1)]
       in .low_pass?, .high_pass? then [signal, PatchPin.new("cutoff", 1400.0, 1.0, 20000.0, 1.0)]
       in .drive?                 then [signal, PatchPin.new("amount", 1.0, 0.0, 32.0)]
       in .pan?                   then [signal, PatchPin.new("position", 0.0, -1.0, 1.0)]
       in .output?                then [signal, PatchPin.new("gain", 0.2, 0.0, 1.0), PatchPin.event("finish")]
       end
+    end
+
+    private def control(name, default = 0.0)
+      PatchPin.new(name, default, -20000.0, 20000.0)
     end
   end
 

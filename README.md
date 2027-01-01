@@ -938,6 +938,36 @@ input drivers, invalid ports and invalid settings even in disconnected branches.
 To render offline use `Headless` or pass a fresh `PatchSource` to
 `Mixer#play_source` for each voice.
 
+#### Drive pitch and loudness together
+
+Fan out the same parameter to several inputs to give gameplay one control
+over a sound. For example, create an `intensity` parameter from 0 to 1
+and connect its `out` to the `signal` of two `map_range` nodes.
+
+- For pitch, set the output range to 57–69. Connect it through `quantize`
+  (step 1) to the `note` input of `note_to_frequency`, then connect the
+  result to a sine oscillator's `frequency`. This plays the notes from
+  A3 to A4. Omit `quantize` for a continuous slide.
+- For volume, set the other output range to −36 through −6. Connect it
+  to the `decibels` input of `db_to_gain`, then connect the result to the
+  output's `gain`. Wire the oscillator to the output's `signal`.
+
+Calling `game.output.patch_parameter(cue, "intensity", 1.0, frames: 4800)`
+ramps both branches together over 100 ms at 48 kHz. Each branch can also
+shape its own timing. Insert `smooth` before the volume mapping to soften
+sudden changes, or `sample_hold` before the pitch mapping with a
+`trigger_repeat` wired to `trigger` to change notes on the beat.
+
+| Node | Behavior |
+| --- | --- |
+| `map_range` | Clamps the signal to the input range, raises the resulting fraction to `curve` (default 1), then scales it to the output range. Either range can run backwards. Equal input endpoints give `output_min`. |
+| `quantize` | Snaps to the nearest multiple of `step` relative to `origin`. Half steps go to the even step index. Set `step` to zero to bypass. |
+| `smooth` | Starts at the first sample. Independent `rise` and `fall` time constants in seconds close about 63% of the gap in one time constant. Zero follows immediately. |
+| `sample_hold` | Captures both channels on the first frame and again on each trigger. Holds the last pair between hits. |
+| `note_to_frequency` | Converts fractional MIDI notes 0–127 to Hz. Set `tuning` to A4 in Hz (default 440). |
+| `semitones_to_ratio` | Converts −48 to +48 semitones into a multiplier. For example, +12 doubles the playback rate. |
+| `db_to_gain` | Converts dB to linear gain. Values at or below −120 dB give silence. The conversion caps at +24 dB and the output node limits its gain to 1. |
+
 #### Trim a patch clip and release its loop
 
 Clip nodes can use a slice of a longer recording. Set absolute times in
