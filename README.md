@@ -12,6 +12,13 @@ checks, asset loading, voice handles and routing. PCM playback shares Kino's
 interpolation, occlusion filter and voice budget. The master uses Garnet's
 existing hard clipping so a second soft clip never changes the output.
 
+Kino also renders buffered streams and procedural `SoundSource` voices.
+Garnet owns decoder lifetimes, profiling and completion events. If a procedural
+source temporarily runs dry, return zero frames with `finished?` false. The
+mixer retries on the next block and preserves fractional pitch across short
+reads. Set `finished?` when the last frames have been delivered so the mixer
+can close the source at the correct sample.
+
 `shards install` builds the bridge automatically. If you skipped postinstall
 scripts, run this from the project that installed the shards.
 

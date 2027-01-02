@@ -2,16 +2,7 @@ module Garnet::Audio
   record Bus, mixer_id : UInt64, index : Int32
   record Voice, mixer_id : UInt64, serial : UInt64
 
-  # Half-open range of frames at the mixer sample rate, after resampling.
-  struct StreamRegion
-    getter first : Int64, limit : Int64
-
-    def initialize(first : Int, limit : Int)
-      @first = first.to_i64
-      @limit = limit.to_i64
-      raise ArgumentError.new("Invalid stream region") unless 0 <= @first < @limit
-    end
-  end
+  alias StreamRegion = Kino::Mixer::StreamRegion
 
   record SendTrack, from_bus : Bus, to_bus : Bus, gain : Float32, pre_fader : Bool = false
 
@@ -134,18 +125,8 @@ module Garnet::Audio
       end
     end
 
-    private module Occlusion
-      getter occlusion_param = Parameter.new(0.0, min: 0.0, max: 1.0)
-      include Kino::Mixer::StereoPlayback
-    end
-
-    # Independent of gain automation so a spatial update cannot cancel a fade.
-    private record BankRelease, finish : UInt64, frames : UInt64 do
-      def self.apply(gain, frame, fade) : Float32
-        return gain unless fade
-        gain * ((fade.finish - frame) / fade.frames).to_f32
-      end
-    end
+    private alias Occlusion = Kino::Mixer::OccludedPlayback
+    private alias BankRelease = Kino::Mixer::VoiceRelease
 
     private class Playback
       include Occlusion
@@ -185,34 +166,16 @@ module Garnet::Audio
       end
     end
 
-    private class Streaming
-      include Occlusion
-      getter pitch_param = Parameter.new(1.0, min: 0.001, max: 64.0)
-      property release : BankRelease?
+    private class Streaming < Kino::Mixer::StreamPlayback
       property pattern : BankPlayback?
-      @current : Tuple(Float32, Float32)?
-      @following : Tuple(Float32, Float32)?
-      @fraction = 0.0
-      @region : StreamRegion?
-      getter bus : Int32, error : String?
-      getter gain_param : Parameter
-      getter pan_param : Parameter
-      property start : UInt64
-      property pending_clock : ClockTime?
       @decoder : Kino::Audio::Decoder? = nil
       @owned_io : IO? = nil
       # The mixer owner: stream decoders are only touched on that thread.
       @owner = Thread.current
-      @buffer : Slice(Float32)
-      @count = 0
-      @cursor = 0
 
-      def initialize(io : IO, rate : Int32, @bus : Int32, @start : UInt64, gain : Float32, pan : Float32,
-                     @loop : Bool, buffer_frames : Int32, owns_io : Bool = false, @pending_clock : ClockTime? = nil, @region = nil)
-        raise ArgumentError.new("Invalid streaming buffer size") unless (1..65_536).includes?(buffer_frames)
-        @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
-        @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
-        @buffer = Slice(Float32).new(buffer_frames * 2)
+      def initialize(io : IO, rate : Int32, bus : Int32, start : UInt64, gain : Float32, pan : Float32,
+                     loop : Bool, buffer_frames : Int32, owns_io : Bool = false, pending_clock : ClockTime? = nil, region = nil)
+        super(rate, bus, start, gain, pan, loop, buffer_frames, pending_clock, region)
         @owned_io = owns_io ? io : nil
         begin
           @decoder = open_decoder(io, rate)
@@ -223,14 +186,12 @@ module Garnet::Audio
         end
       end
 
-      def initialize(path : String, rate : Int32, @bus : Int32, @start : UInt64, gain : Float32, pan : Float32,
-                     @loop : Bool, buffer_frames : Int32, @pending_clock : ClockTime? = nil, @region = nil)
+      def initialize(path : String, rate : Int32, bus : Int32, start : UInt64, gain : Float32, pan : Float32,
+                     loop : Bool, buffer_frames : Int32, pending_clock : ClockTime? = nil, region = nil)
         unless (1..65_536).includes?(buffer_frames) && !path.includes?('\0')
           raise ArgumentError.new("Invalid streaming path or buffer size")
         end
-        @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
-        @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
-        @buffer = Slice(Float32).new(buffer_frames * 2)
+        super(rate, bus, start, gain, pan, loop, buffer_frames, pending_clock, region)
         file = begin
           File.open(path, "rb")
         rescue ex : IO::Error
@@ -247,12 +208,9 @@ module Garnet::Audio
       end
 
       # Decodes from an in-memory copy of *encoded* via `Kino::Audio::Decoder`.
-      def initialize(encoded : Bytes, rate : Int32, @bus : Int32, @start : UInt64, gain : Float32, pan : Float32,
-                     @loop : Bool, buffer_frames : Int32, @pending_clock : ClockTime? = nil, @region = nil)
-        raise ArgumentError.new("Invalid streaming buffer size") unless (1..65_536).includes?(buffer_frames)
-        @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
-        @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
-        @buffer = Slice(Float32).new(buffer_frames * 2)
+      def initialize(encoded : Bytes, rate : Int32, bus : Int32, start : UInt64, gain : Float32, pan : Float32,
+                     loop : Bool, buffer_frames : Int32, pending_clock : ClockTime? = nil, region = nil)
+        super(rate, bus, start, gain, pan, loop, buffer_frames, pending_clock, region)
         mem = IO::Memory.new(encoded.dup, writeable: false)
         @owned_io = mem
         begin
@@ -270,58 +228,6 @@ module Garnet::Audio
           decoder.seek(region.first)
         end
         decoder
-      end
-
-      def seek(frame : Int) : Nil
-        raise ArgumentError.new("Negative audio seek") if frame < 0
-        if (region = @region) && !(region.first <= frame < region.limit)
-          raise ArgumentError.new("Seek outside stream region")
-        end
-        reposition(frame)
-        @current = @following = nil
-        @fraction = 0.0
-      end
-
-      private def reposition(frame)
-        dec = @decoder || raise Error.new("Audio stream is closed")
-        dec.seek(frame.to_i64)
-        @count = @cursor = 0
-      rescue ex : Kino::Audio::Error | IO::Error
-        raise Error.new("Could not seek audio stream: #{ex.message}")
-      end
-
-      def mix(output : Slice(Float32), first : Int32, frames : Int32, sample_clock : UInt64,
-              clocks : Hash(ClockId, Clock), modulators : Hash(ModulatorId, Modulator)) : Int32?
-        if @current || @pitch_param.automated? || @pitch_param.value != 1
-          mix_pitched(output, first, frames, sample_clock, clocks, modulators)
-        else
-          mix_unpitched(output, first, frames, sample_clock, clocks, modulators)
-        end
-      end
-
-      private def mix_unpitched(output, first, frames, sample_clock, clocks, modulators) : Int32?
-        offset = first
-        automated = @release || @gain_param.automated? || @pan_param.automated? ||
-                    @occlusion_param.automated? || @occlusion_param.value > 1e-4
-        const_left, const_right = pan_gains(@gain_param.value.to_f32, @pan_param.value.to_f32)
-        while offset < frames
-          if @cursor == @count
-            return offset unless refill
-          end
-          count = {@count - @cursor, frames - offset}.min
-          if automated
-            mix_automated(output, offset, count, sample_clock, clocks, modulators)
-          else
-            mix_constant(output, offset, count, const_left, const_right)
-          end
-          @cursor += count
-          offset += count
-          return offset if region_finished?
-        end
-        nil
-      rescue error : Error
-        @error = error.message
-        offset || first
       end
 
       def close : Nil
@@ -344,309 +250,41 @@ module Garnet::Audio
         end
       end
 
-      private def region_finished? : Bool
-        return false if @loop || @cursor < @count
-        region = @region || return false
-        @decoder.try(&.current_frame) == region.limit
-      end
-
       {% if flag?(:garnet_profile) %}
         getter read_frames = 0_i64
         getter read_time = Time::Span.zero
-
-        def buffer_bytes : Int64
-          @buffer.size.to_i64 * sizeof(Float32)
-        end
       {% end %}
 
-      private def refill : Bool
-        fill
-        return true if @count > 0
-        return false unless @loop
-        reposition(@region.try(&.first) || 0_i64)
-        fill
-        @count > 0
+      private def decoder
+        @decoder || raise Kino::Mixer::PlaybackError.new("Audio stream is closed")
       end
 
-      # Keep the bracketing stereo frames across blocks. A refill may wrap
-      # to a region start or replace even a single-frame decoder buffer.
-      private def read_frame
-        return unless @cursor < @count || refill
-        index = @cursor * 2
-        @cursor += 1
-        {@buffer[index], @buffer[index + 1]}
+      protected def input_position : Int64
+        decoder.current_frame
       end
 
-      private def advance_input(pitch)
-        @fraction += pitch
-        while @fraction >= 1
-          @fraction -= 1
-          @current = @following
-          return false unless @current
-          @following = read_frame
-        end
-        true
+      protected def seek_input(frame : Int64) : Nil
+        decoder.seek(frame)
+      rescue ex : Kino::Audio::Error | IO::Error
+        raise Kino::Mixer::PlaybackError.new("Could not seek audio stream: #{ex.message}")
       end
 
-      private def mix_pitched(output, offset, frames, clock, clocks, modulators) : Int32?
-        rate = @decoder.try(&.sample_rate) || raise Error.new("Audio stream is closed")
-        unless @current
-          @current = read_frame
-          @following = read_frame if @current
-        end
-        while offset < frames
-          current = @current || return offset
-          following = @following || current
-          fraction = @fraction.to_f32
-          left = current[0] + (following[0] - current[0]) * fraction
-          right = current[1] + (following[1] - current[1]) * fraction
-          at = clock + offset.to_u64
-          amount = @occlusion_param.sample(offset, at, clocks, modulators).to_f32
-          left, right = filter(left, right, amount, rate)
-          gain = @gain_param.sample(offset, at, clocks, modulators).to_f32
-          gain = BankRelease.apply(gain, at, @release)
-          pan = @pan_param.sample(offset, at, clocks, modulators).to_f32
-          l_gain, r_gain = pan_gains(gain, pan)
-          output[offset * 2] += left * l_gain
-          output[offset * 2 + 1] += right * r_gain
-          pitch = @pitch_param.sample(offset, at, clocks, modulators)
-          offset += 1
-          return offset unless advance_input(pitch)
-        end
-        nil
-      rescue error : Error
-        @error = error.message
-        offset
-      end
-
-      private def mix_constant(output : Slice(Float32), offset : Int32, count : Int32,
-                               left : Float32, right : Float32) : Nil
-        count.times do |index|
-          input = (@cursor + index) * 2
-          destination = (offset + index) * 2
-          output[destination] += @buffer[input] * left
-          output[destination + 1] += @buffer[input + 1] * right
-        end
-        last = (@cursor + count - 1) * 2
-        @occ_l = @buffer[last]
-        @occ_r = @buffer[last + 1]
-      end
-
-      private def mix_automated(output : Slice(Float32), offset : Int32, count : Int32,
-                                sample_clock : UInt64, clocks : Hash(ClockId, Clock),
-                                modulators : Hash(ModulatorId, Modulator)) : Nil
-        rate = @decoder.try(&.sample_rate) || raise Error.new("Audio stream is closed")
-        count.times do |index|
-          frame_idx = offset + index
-          frame_clock = sample_clock + frame_idx.to_u64
-          gain = @gain_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
-          gain = BankRelease.apply(gain, frame_clock, @release)
-          pan = @pan_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
-          left, right = pan_gains(gain, pan)
-          input = (@cursor + index) * 2
-          destination = frame_idx * 2
-          amount = @occlusion_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
-          l, r = filter(@buffer[input], @buffer[input + 1], amount, rate)
-          output[destination] += l * left
-          output[destination + 1] += r * right
-        end
-      end
-
-      private def pan_gains(gain : Float32, pan : Float32) : Tuple(Float32, Float32)
-        {gain * (1_f32 - {pan, 0_f32}.max), gain * (1_f32 + {pan, 0_f32}.min)}
-      end
-
-      private def fill : Nil
-        dec = @decoder || raise Error.new("Audio stream is closed")
-        frames = @buffer.size // 2
-        if region = @region
-          frames = {frames, region.limit - dec.current_frame}.min.to_i
-        end
+      protected def read_input(output : Slice(Float32)) : Int32
         {% if flag?(:garnet_profile) %}
           started = Time.instant
         {% end %}
-        @count = frames > 0 ? dec.read(@buffer[0, frames * 2]) : 0
+        count = decoder.read(output)
         {% if flag?(:garnet_profile) %}
           @read_time += Time.instant - started
-          @read_frames += @count
+          @read_frames += count
         {% end %}
-        @cursor = 0
+        count
       rescue ex : Kino::Audio::Error | IO::Error
-        raise Error.new("Could not read audio stream: #{ex.message}")
+        raise Kino::Mixer::PlaybackError.new("Could not read audio stream: #{ex.message}")
       end
     end
 
-    private class SourcePlayback
-      RESAMPLE_CHUNK = 512
-
-      getter source : SoundSource, bus : Int32, error : String?
-      getter gain_param : Parameter
-      getter pitch_param : Parameter
-      getter pan_param : Parameter
-      property start : UInt64
-      property pending_clock : ClockTime?
-
-      @scratch : Slice(Float32) = Slice(Float32).empty
-      @resample_buf : Slice(Float32) = Slice(Float32).new((RESAMPLE_CHUNK + 1) * 2, 0_f32)
-      @resample_count = 0
-      @resample_cursor = 0.0
-      @source_eof = false
-      @closed = false
-
-      def initialize(@source : SoundSource, @bus : Int32, @start : UInt64, gain : Float32,
-                     pitch : Float32, pan : Float32, @pending_clock : ClockTime? = nil)
-        @gain_param = Parameter.new(gain.to_f64, min: 0.0, max: 1.0)
-        @pitch_param = Parameter.new(pitch.to_f64, min: 0.001, max: 64.0)
-        @pan_param = Parameter.new(pan.to_f64, min: -1.0, max: 1.0)
-      end
-
-      def seek(frame : Int32) : Nil
-        raise ArgumentError.new("Negative audio seek") if frame < 0
-        unless @source.seek(frame.to_i64)
-          raise Error.new("Audio source does not support seeking")
-        end
-        @resample_count = 0
-        @resample_cursor = 0.0
-        @source_eof = false
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        @source.close
-      end
-
-      def mix(output : Slice(Float32), first : Int32, frames : Int32, sample_rate : Int32,
-              sample_clock : UInt64, clocks : Hash(ClockId, Clock),
-              modulators : Hash(ModulatorId, Modulator)) : Int32?
-        if !@pitch_param.automated? && @pitch_param.value == 1.0 && @resample_count == 0
-          mix_direct(output, first, frames, sample_rate, sample_clock, clocks, modulators)
-        else
-          mix_resampled(output, first, frames, sample_rate, sample_clock, clocks, modulators)
-        end
-      rescue ex : Exception
-        @error = ex.message || "SoundSource render failed"
-        first
-      end
-
-      private def mix_direct(output : Slice(Float32), first : Int32, frames : Int32, sample_rate : Int32,
-                             sample_clock : UInt64, clocks : Hash(ClockId, Clock),
-                             modulators : Hash(ModulatorId, Modulator)) : Int32?
-        offset = first
-        while offset < frames
-          needed = frames - offset
-          slice = ensure_scratch(needed * 2)
-          written = @source.render(slice, sample_rate).clamp(0, needed)
-          accumulate_slice(output, slice, offset, written, sample_clock, clocks, modulators) if written > 0
-          offset += written
-          if written == 0
-            return @source.finished? ? offset : nil
-          end
-          return offset if @source.finished?
-        end
-        nil
-      end
-
-      private def mix_resampled(output : Slice(Float32), first : Int32, frames : Int32, sample_rate : Int32,
-                                sample_clock : UInt64, clocks : Hash(ClockId, Clock),
-                                modulators : Hash(ModulatorId, Modulator)) : Int32?
-        offset = first
-        while offset < frames
-          unless ensure_resample_ready(sample_rate)
-            return @source_eof ? offset : nil
-          end
-          frame_clock = sample_clock + offset.to_u64
-          gain = @gain_param.sample(offset, frame_clock, clocks, modulators).to_f32
-          pan = @pan_param.sample(offset, frame_clock, clocks, modulators).to_f32
-          pitch = @pitch_param.sample(offset, frame_clock, clocks, modulators)
-          write_resampled_frame(output, offset, gain, pan)
-          offset += 1
-          @resample_cursor += pitch
-        end
-        nil
-      end
-
-      private def ensure_resample_ready(sample_rate : Int32) : Bool
-        while @resample_cursor + 1.0 >= @resample_count
-          return false if @source_eof
-          pull_resample_chunk(sample_rate)
-          return false if @resample_cursor >= @resample_count
-        end
-        true
-      end
-
-      private def pull_resample_chunk(sample_rate : Int32) : Nil
-        carry = 0
-        if @resample_count > 0 && @resample_cursor < @resample_count
-          base = @resample_cursor.to_i
-          carry = @resample_count - base
-          carry.times do |idx|
-            @resample_buf[idx * 2] = @resample_buf[(base + idx) * 2]
-            @resample_buf[idx * 2 + 1] = @resample_buf[(base + idx) * 2 + 1]
-          end
-          @resample_cursor -= base
-        else
-          @resample_cursor = 0.0
-        end
-
-        space = RESAMPLE_CHUNK + 1 - carry
-        dest = @resample_buf[carry * 2, space * 2]
-        written = @source.render(dest, sample_rate).clamp(0, space)
-        @resample_count = carry + written
-        @source_eof = true if written == 0 && @source.finished?
-      end
-
-      private def write_resampled_frame(output : Slice(Float32), offset : Int32,
-                                        gain : Float32, pan : Float32) : Nil
-        idx0 = @resample_cursor.to_i
-        idx1 = idx0 + 1 < @resample_count ? idx0 + 1 : idx0
-        frac = (@resample_cursor - idx0).to_f32
-        left_gain = gain * (1_f32 - {pan, 0_f32}.max)
-        right_gain = gain * (1_f32 + {pan, 0_f32}.min)
-        l0 = @resample_buf[idx0 * 2]
-        r0 = @resample_buf[idx0 * 2 + 1]
-        out_idx = offset * 2
-        output[out_idx] += (l0 + (@resample_buf[idx1 * 2] - l0) * frac) * left_gain
-        output[out_idx + 1] += (r0 + (@resample_buf[idx1 * 2 + 1] - r0) * frac) * right_gain
-      end
-
-      private def accumulate_slice(output : Slice(Float32), slice : Slice(Float32), offset : Int32,
-                                   written : Int32, sample_clock : UInt64,
-                                   clocks : Hash(ClockId, Clock),
-                                   modulators : Hash(ModulatorId, Modulator)) : Nil
-        automated = @gain_param.automated? || @pan_param.automated?
-        const_gain = @gain_param.value.to_f32
-        const_pan = @pan_param.value.to_f32
-        const_left = const_gain * (1_f32 - {const_pan, 0_f32}.max)
-        const_right = const_gain * (1_f32 + {const_pan, 0_f32}.min)
-        written.times do |index|
-          frame_idx = offset + index
-          if automated
-            frame_clock = sample_clock + frame_idx.to_u64
-            gain = @gain_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
-            pan = @pan_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
-            left = gain * (1_f32 - {pan, 0_f32}.max)
-            right = gain * (1_f32 + {pan, 0_f32}.min)
-          else
-            left = const_left
-            right = const_right
-          end
-          src_idx = index * 2
-          dst_idx = frame_idx * 2
-          output[dst_idx] += slice[src_idx] * left
-          output[dst_idx + 1] += slice[src_idx + 1] * right
-        end
-      end
-
-      private def ensure_scratch(size : Int32) : Slice(Float32)
-        if @scratch.size < size
-          @scratch = Slice(Float32).new(size, 0_f32)
-        end
-        slice = @scratch[0, size]
-        slice.fill(0_f32)
-        slice
-      end
-    end
+    private alias SourcePlayback = Kino::Mixer::SourcePlayback
 
     alias VoiceState = Playback | Streaming | SourcePlayback
 
@@ -1051,6 +689,8 @@ module Garnet::Audio
         raise ArgumentError.new("Seek frame is outside the playback range")
       end
       state.phase = frame.to_f64 * @sample_rate
+    rescue ex : Kino::Mixer::PlaybackError
+      raise Error.new(ex.message)
     end
 
     def gain(bus : Bus, gain : Number) : Nil
@@ -1412,7 +1052,7 @@ module Garnet::Audio
       if release && release <= finish
         frames = (release - sample_clock).to_i
       end
-      if ended = mix(state, buffer, offset, frames)
+      if offset < frames && (ended = mix(state, buffer, offset, frames))
         error = voice_error(state)
         kind = error ? CompletionKind::Failed : CompletionKind::Finished
         @finished << Completion.new(voice, kind, sample_clock + ended.to_u64, error)
@@ -1574,7 +1214,7 @@ module Garnet::Audio
         before_time = state.read_time
         before_frames = state.read_frames
       {% end %}
-      ended = state.mix(output, offset, frames, sample_clock, @clocks, @modulators)
+      ended = @engine.mix_source(state, output, offset, frames)
       {% if flag?(:garnet_profile) %}
         # Capture reads before completed voices are removed from the mixer.
         @stream_read_time += state.read_time - before_time
@@ -1584,7 +1224,7 @@ module Garnet::Audio
     end
 
     private def mix(state : SourcePlayback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      state.mix(output, offset, frames, @sample_rate, sample_clock, @clocks, @modulators)
+      @engine.mix_source(state, output, offset, frames)
     end
 
     private def resolve_voice_offset(state : VoiceState, frames : Int32, finish : UInt64) : Int32?
