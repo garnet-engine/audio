@@ -169,9 +169,18 @@ module Garnet::Audio
       end
     end
 
+    # Independent of gain automation so a spatial update cannot cancel a fade.
+    private record BankRelease, finish : UInt64, frames : UInt64 do
+      def self.apply(gain, frame, fade) : Float32
+        return gain unless fade
+        gain * ((fade.finish - frame) / fade.frames).to_f32
+      end
+    end
+
     private class Playback
       include Occlusion
       getter sound : Sound, bus : Int32
+      property release : BankRelease?
       getter? notify : Bool
       getter priority : Int32?
       getter? virtual = false
@@ -209,6 +218,7 @@ module Garnet::Audio
     private class Streaming
       include Occlusion
       getter pitch_param = Parameter.new(1.0, min: 0.001, max: 64.0)
+      property release : BankRelease?
       property pattern : BankPlayback?
       @current : Tuple(Float32, Float32)?
       @following : Tuple(Float32, Float32)?
@@ -321,7 +331,7 @@ module Garnet::Audio
 
       private def mix_unpitched(output, first, frames, sample_clock, clocks, modulators) : Int32?
         offset = first
-        automated = @gain_param.automated? || @pan_param.automated? ||
+        automated = @release || @gain_param.automated? || @pan_param.automated? ||
                     @occlusion_param.automated? || @occlusion_param.value > 1e-4
         const_left, const_right = pan_gains(@gain_param.value.to_f32, @pan_param.value.to_f32)
         while offset < frames
@@ -424,6 +434,7 @@ module Garnet::Audio
           amount = @occlusion_param.sample(offset, at, clocks, modulators).to_f32
           left, right = filter(left, right, amount, rate)
           gain = @gain_param.sample(offset, at, clocks, modulators).to_f32
+          gain = BankRelease.apply(gain, at, @release)
           pan = @pan_param.sample(offset, at, clocks, modulators).to_f32
           l_gain, r_gain = pan_gains(gain, pan)
           output[offset * 2] += left * l_gain
@@ -459,6 +470,7 @@ module Garnet::Audio
           frame_idx = offset + index
           frame_clock = sample_clock + frame_idx.to_u64
           gain = @gain_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
+          gain = BankRelease.apply(gain, frame_clock, @release)
           pan = @pan_param.sample(frame_idx, frame_clock, clocks, modulators).to_f32
           left, right = pan_gains(gain, pan)
           input = (@cursor + index) * 2
@@ -1211,6 +1223,11 @@ module Garnet::Audio
       @buses[bus.index].meter
     end
 
+    # Current voice gain before the bus fader and processing.
+    def gain(voice : Voice) : Float32
+      playback(voice).gain_param.value.to_f32
+    end
+
     def gain(voice : Voice, gain : Number) : Nil
       gain_f = gain.to_f32
       check_gain(gain_f)
@@ -1471,10 +1488,16 @@ module Garnet::Audio
     end
 
     private def render_voice(voice, state, buffer, offset, frames, finish)
+      release = state.release.try(&.finish) unless state.is_a?(SourcePlayback)
+      if release && release <= finish
+        frames = (release - @sample_clock).to_i
+      end
       if ended = mix(state, buffer, offset, frames)
         error = voice_error(state)
         kind = error ? CompletionKind::Failed : CompletionKind::Finished
         @finished << Completion.new(voice, kind, @sample_clock + ended.to_u64, error)
+      elsif release && release <= finish
+        @finished << Completion.new(voice, :stopped, release)
       else
         settle_voice_params(state, finish)
       end
@@ -1592,7 +1615,8 @@ module Garnet::Audio
     private def mix(state : Playback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
       budget = @clip_budget
       routed = !budget || (@buses[state.bus].solo_input? && @buses[state.bus].clip_weight > 0)
-      return skip_clip(state, offset, frames) if budget && skip_clip?(state, budget, frames, routed)
+      # Budget coverage is for the full buffer even if this voice ends early.
+      return skip_clip(state, offset, frames) if budget && skip_clip?(state, budget, output.size // 2, routed)
       phase = state.phase
       limit = state.limit
       end_phase = limit.to_f64 * @sample_rate
@@ -1601,6 +1625,7 @@ module Garnet::Audio
       while offset < frames
         frame_clock = @sample_clock + offset.to_u64
         current_gain = state.gain_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
+        current_gain = BankRelease.apply(current_gain, frame_clock, state.release)
         current_pan = state.pan_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         current_pitch = state.pitch_param.sample(offset, frame_clock, @clocks, @modulators)
         current_occ = state.occlusion_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
