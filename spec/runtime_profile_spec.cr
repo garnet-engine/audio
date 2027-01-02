@@ -239,3 +239,29 @@ require "../src/garnet-audio/plugin"
     world.try &.close
   end
 {% end %}
+
+{% if flag?(:garnet_profile) %}
+  describe Garnet::Audio::Mixer do
+    it "exposes the same Kino snapshot used to attribute a scheduled voice to its cue" do
+      mix = Garnet::Audio::Mixer.new
+      clip = Garnet::Audio::Sound.new(Slice(Float32).new(32, 0.1_f32))
+      voice = mix.play(clip, at: 10_u64)
+      cue = Garnet::Audio::Cue.new(17_u64)
+      rows = [] of Garnet::Audio::VoiceReading
+      mix.capture_voices(rows, {voice => cue})
+      snapshot = mix.profile_snapshot
+      snapshot.should be_a(Kino::Mixer::Session::ProfileSnapshot)
+      snapshot.scheduled.should eq(1)
+      rows.first.cue.should eq(cue)
+      rows.first.state.scheduled?.should be_true
+      mix.render(Slice(Float32).new(22))
+      mix.capture_voices(rows, {voice => cue})
+      rows.size.should eq(1)
+      rows.first.state.playing?.should be_true
+      rows.first.voice.should eq(voice)
+      mix.profile_snapshot.scheduled.should eq(0)
+    ensure
+      mix.try(&.close)
+    end
+  end
+{% end %}

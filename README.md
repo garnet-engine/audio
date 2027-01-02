@@ -10,7 +10,7 @@ render loop, routing, clocks, modulation, voice limits, snapshots, bank
 patterns, adaptive music, multi-listener placement and acoustic transitions.
 [Kino](https://github.com/kino-player/kino)
 connects the session to file, byte and IO decoders. Garnet supplies content
-sources, engine errors, deferred release on the owner thread, profiling and
+sources, engine errors, deferred release on the owner thread, cue attribution and
 game integration. Existing handles belong to the mixer that created them.
 The stereo master hard clips once at output.
 
@@ -217,7 +217,9 @@ ambience, dialogue). `play` takes a `delay:` in seconds or as a `Time::Span`.
 
 ### Profile game audio
 
-Build with `-Dgarnet_profile` and attach the regular game profiler. The
+Build with `-Dgarnet_profile` and attach the regular game profiler. Kino
+Mixer measures active voice state, memory usage, rendering and decoder
+reads. Garnet associates voice handles with cues and emitters. The
 plugin writes `audio.*` counters into each recorded frame of the
 `.gprof` session. The mixer publishes values alongside the sample clock
 and meters. The World thread records all work since its last collection,
