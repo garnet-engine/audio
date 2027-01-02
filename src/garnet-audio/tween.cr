@@ -4,28 +4,35 @@ module Garnet::Audio
   alias ClockId = UInt32
   alias ModulatorId = UInt32
 
-  # Easing curves matching Kira's tween easing variants.
+  # Easing curves delegating standard curves to `Kino::DSP::Easing` with
+  # optional per-control `MixCurve` blending.
   struct Easing
-    enum Kind
-      Linear
-      InPowf
-      OutPowf
-      InOutPowf
-      InPowi
-      OutPowi
-      InOutPowi
-      SmoothStep
+    alias Kind = Kino::DSP::Easing::Kind
+
+    @base : Kino::DSP::Easing
+    @mix_curve : MixCurve?
+
+    def initialize(kind : Kind = Kind::Linear, power_f : Float64 = 1.0, power_i : Int32 = 1, @mix_curve : MixCurve? = nil)
+      @base = Kino::DSP::Easing.new(kind, power_f, power_i)
     end
 
-    getter kind : Kind
-    getter power_f : Float64
-    getter power_i : Int32
-
-    def initialize(@kind : Kind = Kind::Linear, @power_f : Float64 = 1.0, @power_i : Int32 = 1, @mix_curve : MixCurve? = nil)
+    protected def initialize(@base : Kino::DSP::Easing, @mix_curve : MixCurve? = nil)
     end
 
-    Linear     = new(Kind::Linear)
-    SmoothStep = new(Kind::SmoothStep)
+    def kind : Kind
+      @base.kind
+    end
+
+    def power_f : Float64
+      @base.power_f
+    end
+
+    def power_i : Int32
+      @base.power_i
+    end
+
+    Linear     = new(Kino::DSP::Easing::Linear)
+    SmoothStep = new(Kino::DSP::Easing::SmoothStep)
 
     def self.linear : self
       Linear
@@ -36,85 +43,40 @@ module Garnet::Audio
     end
 
     def self.in_powf(power : Number) : self
-      val = check_powf(power.to_f64)
-      new(Kind::InPowf, power_f: val)
+      new(Kino::DSP::Easing.in_powf(power))
     end
 
     def self.out_powf(power : Number) : self
-      val = check_powf(power.to_f64)
-      new(Kind::OutPowf, power_f: val)
+      new(Kino::DSP::Easing.out_powf(power))
     end
 
     def self.in_out_powf(power : Number) : self
-      val = check_powf(power.to_f64)
-      new(Kind::InOutPowf, power_f: val)
+      new(Kino::DSP::Easing.in_out_powf(power))
     end
 
     def self.in_powi(power : Int32) : self
-      val = check_powi(power)
-      new(Kind::InPowi, power_i: val)
+      new(Kino::DSP::Easing.in_powi(power))
     end
 
     def self.out_powi(power : Int32) : self
-      val = check_powi(power)
-      new(Kind::OutPowi, power_i: val)
+      new(Kino::DSP::Easing.out_powi(power))
     end
 
     def self.in_out_powi(power : Int32) : self
-      val = check_powi(power)
-      new(Kind::InOutPowi, power_i: val)
+      new(Kino::DSP::Easing.in_out_powi(power))
     end
 
     def with_curve(curve : MixCurve) : self
-      Easing.new(kind, power_f, power_i, curve)
+      Easing.new(@base, curve)
     end
 
     def apply(progress : Float64) : Float64
       clamped = progress.clamp(0.0, 1.0)
       if curve = @mix_curve
         return curve.apply(clamped) if curve.influence == 1.0
-        return curve.apply(clamped, base_progress(clamped))
+        return curve.apply(clamped, @base.apply(clamped))
       end
-      base_progress(clamped)
-    end
-
-    private def base_progress(clamped : Float64) : Float64
-      case @kind
-      in .linear?      then clamped
-      in .in_powf?     then clamped ** @power_f
-      in .out_powf?    then 1.0 - (1.0 - clamped) ** @power_f
-      in .in_out_powf? then apply_in_out_powf(clamped, @power_f)
-      in .in_powi?     then clamped ** @power_i
-      in .out_powi?    then 1.0 - (1.0 - clamped) ** @power_i
-      in .in_out_powi? then apply_in_out_powi(clamped, @power_i)
-      in .smooth_step? then clamped * clamped * (3.0 - 2.0 * clamped)
-      end
-    end
-
-    private def apply_in_out_powf(clamped : Float64, power : Float64) : Float64
-      if clamped < 0.5
-        0.5 * (2.0 * clamped) ** power
-      else
-        1.0 - 0.5 * (2.0 * (1.0 - clamped)) ** power
-      end
-    end
-
-    private def apply_in_out_powi(clamped : Float64, power : Int32) : Float64
-      if clamped < 0.5
-        0.5 * (2.0 * clamped) ** power
-      else
-        1.0 - 0.5 * (2.0 * (1.0 - clamped)) ** power
-      end
-    end
-
-    private def self.check_powf(power : Float64) : Float64
-      raise ArgumentError.new("Easing power must be finite and > 0") unless power.finite? && power > 0.0
-      power
-    end
-
-    private def self.check_powi(power : Int32) : Int32
-      raise ArgumentError.new("Easing integer power must be > 0") unless power > 0
-      power
+      @base.apply(clamped)
     end
   end
 

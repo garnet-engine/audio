@@ -2,8 +2,6 @@ name: garnet-audio
 version: 0.1.0
 crystal: ">= 1.19.1"
 license: MIT
-scripts:
-  postinstall: cmake -P native/build.cmake
 dependencies:
   # Only `garnet-audio/plugin` needs the runtime (and through it the ECS).
   garnet-runtime:
@@ -23,4 +21,16 @@ dependencies:
   # Pure-Crystal audio codec decoding (WAV, FLAC, MP3 -> raw PCM).
   kino:
     github: kino-cr/kino
+    branch: main
+  # OS hardware playback/capture I/O, device enumeration, and WAV recording.
+  kino-device:
+    github: kino-player/kino-device
+    branch: main
+  # Real-time DSP effects, filters, FFT, convolution, HRTF, easing, and modulators.
+  kino-dsp:
+    github: kino-player/kino-dsp
+    branch: main
+  # Spatial audio math, musical clocks, ducking, variation patterns, and adaptive music.
+  kino-mixer:
+    github: kino-player/kino-mixer
     branch: main

@@ -1,31 +1,5 @@
 module Garnet::Audio
-  # A detector listens to the post-fader stereo peak of a separate bus.
-  struct DuckConfig
-    getter source : String, threshold_db : Float64, depth_db : Float64, attack_ms : Float64, release_ms : Float64
-
-    def initialize(@source : String, @threshold_db = -36.0, @depth_db = 12.0, @attack_ms = 10.0, @release_ms = 250.0)
-      raise ArgumentError.new("Choose a sidechain source") if @source.strip.empty?
-      raise ArgumentError.new("Threshold must be -96..0 dB") unless (-96.0..0.0).includes?(@threshold_db)
-      raise ArgumentError.new("Ducking depth must be 0..96 dB") unless (0.0..96.0).includes?(@depth_db)
-      unless (0.0..60000.0).includes?(@attack_ms) && (0.0..60000.0).includes?(@release_ms)
-        raise ArgumentError.new("Attack and release must be 0..60000 ms")
-      end
-    end
-
-    def to_json_any : JSON::Any
-      JSON.parse({source: source, threshold_db: threshold_db, depth_db: depth_db, attack_ms: attack_ms, release_ms: release_ms}.to_json)
-    end
-
-    def self.from_json_any(node : JSON::Any) : self
-      new(node["source"].as_s, number(node, "threshold_db", -36.0), number(node, "depth_db", 12.0),
-        number(node, "attack_ms", 10.0), number(node, "release_ms", 250.0))
-    end
-
-    private def self.number(node, key, default)
-      value = node[key]? || return default
-      value.as_f? || value.as_i64?.try(&.to_f64) || raise ArgumentError.new("#{key} must be numeric")
-    end
-  end
+  alias DuckConfig = Kino::Mixer::DuckConfig
 
   # A continuous game control with authored endpoints and a smoothing time.
   struct MixParameter
