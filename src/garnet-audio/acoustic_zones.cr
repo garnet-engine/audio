@@ -74,15 +74,7 @@ module Garnet::Audio
       @zones.dup
     end
 
-    def validate(snapshots, buses)
-      ([outside] + @zones.values.map(&.snapshot)).each do |key|
-        snapshot = snapshots[key]? || raise ArgumentError.new("Missing acoustic snapshot #{key}")
-        snapshot.bus_gains.each do |name, gain|
-          raise ArgumentError.new("Unknown acoustic bus #{name}") unless name == "master" || buses.any?(&.name.==(name))
-          raise ArgumentError.new("Invalid acoustic gain for #{name}") unless 0 <= gain <= 1
-        end
-      end
-    end
+    delegate validate, to: @inner
 
     def weights(listeners : Enumerable(Listener), result = {} of String => Float64)
       kino_listeners = listeners.map do |listener|

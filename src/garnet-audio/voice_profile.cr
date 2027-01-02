@@ -19,7 +19,7 @@ module Garnet::Audio
       @voices.each do |voice, state|
         kind = case state
                in Playback       then Profile::AudioVoiceKind::Clip
-               in Streaming      then Profile::AudioVoiceKind::Stream
+               in Stream         then Profile::AudioVoiceKind::Stream
                in SourcePlayback then Profile::AudioVoiceKind::Source
                end
         status = if state.pending_clock || state.start > sample_clock
