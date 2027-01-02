@@ -385,3 +385,137 @@ module BankPatternSpec
     end
   end
 end
+
+module BankPatternSpec
+  def self.limited_bank(policy = "stop_oldest", limit = 1, release_ms = 0.0, cooldown = 0.0)
+    tree = bank(nil, cooldown).to_json_any
+    raw = tree["groups"]["tap"].as_h
+    raw["voice_policy"] = JSON::Any.new(policy)
+    raw["max_voices"] = JSON::Any.new(limit.to_i64)
+    raw["voice_release_ms"] = JSON::Any.new(release_ms)
+    A::SfxBank.from_json(tree)
+  end
+
+  describe "bank voice policy" do
+    it "keeps legacy suppression, round trips settings and rejects malformed policies" do
+      legacy = bank.to_json_any
+      legacy["groups"]["tap"].as_h["max_voices"] = JSON::Any.new(1_i64)
+      player = A::SfxBankPlayer.new(A::SfxBank.from_json(legacy), sounds, A::Mixer.new)
+      player.trigger("tap").should_not be_nil
+      player.trigger("tap").should be_nil
+      player.last_skip.should eq("Group voice limit")
+      group = limited_bank("stop_quietest", release_ms: 1.5).to_json_any["groups"]["tap"]
+      group["voice_policy"].should eq("stop_quietest")
+      group["voice_release_ms"].should eq(1.5)
+      expect_raises(ArgumentError) { limited_bank("unknown") }
+      expect_raises(ArgumentError) { limited_bank(release_ms: -0.01) }
+      expect_raises(ArgumentError) { limited_bank(release_ms: 60001) }
+    end
+
+    it "uses live gain, then age, preserving notifications and unrelated voices" do
+      mixer = A::Mixer.new
+      player = A::SfxBankPlayer.new(limited_bank("stop_quietest", 2), sounds, mixer)
+      outside = mixer.play(sounds["b"], gain: 0)
+      a = (player.trigger("tap") || fail "Expected a bank voice").voice
+      b = (player.trigger("tap") || fail "Expected a bank voice").voice
+      mixer.gain(b, 0.1)
+      render(mixer, 16)
+      c = (player.trigger("tap") || fail "Expected a bank voice").voice
+      mixer.active?(b).should be_false
+      mixer.active?(a).should be_true
+      player.trigger("tap").should_not be_nil
+      mixer.active?(a).should be_false
+      mixer.active?(c).should be_true
+      mixer.active?(outside).should be_true
+      mixer.drain_events.map { |e| {e.voice, e.kind.stopped?, e.sample_frame} }.should eq([{b, true, 16_u64}, {a, true, 16_u64}])
+    end
+
+    it "holds the old sound through cooldown, a full completion queue or a missing replacement stream" do
+      mixer = A::Mixer.new(max_voices: 2)
+      player = A::SfxBankPlayer.new(limited_bank(cooldown: 0.001), {"a" => sounds["a"]}, mixer,
+        streams: {"b" => A::MusicStream.new("missing-variation.wav")})
+      first = (player.trigger("tap") || fail "Expected a bank voice").voice
+      player.trigger("tap").should be_nil
+      player.last_skip.should eq("Cooldown")
+      render(mixer, 48)
+      mixer.stop(mixer.play(sounds["b"]))
+      player.trigger("tap").should be_nil
+      player.last_skip.should eq("Mixer full")
+      mixer.drain_events
+      expect_raises(A::Error) { player.trigger("tap") }
+      mixer.active?(first).should be_true
+      mixer.drain_events.should be_empty
+      render(mixer, 12).first.should eq(0.25_f32)
+    end
+
+    it "swaps private pattern streams and clips in one mixer slot without leaking completions" do
+      file = stream_file(9600)
+      mixer = A::Mixer.new(max_voices: 1)
+      player = A::SfxBankPlayer.new(limited_bank, {"b" => A::Sound.new(Slice(Float32).new(9600, 0.5_f32))}, mixer, streams: {"a" => A::MusicStream.new(file.path)})
+      run = player.start_pattern("tap", Pattern.new(count: 4, interval: 0.05))
+      buffer = render(mixer, 7201)
+      run.skipped.should eq(0)
+      [0, 2400, 4800, 7200].map { |frame| buffer[frame * 2] }.should eq([0.25_f32, 0.5_f32, 0.25_f32, 0.5_f32])
+      render(mixer, 4800)
+      run.playing?.should be_false
+      mixer.drain_events.should be_empty
+    ensure
+      mixer.try(&.close)
+      file.try(&.delete)
+    end
+
+    it "keeps the release envelope independent of spatial gain updates and block size" do
+      [1, 7, 48, 96].each do |frames|
+        mixer = A::Mixer.new
+        player = A::SfxBankPlayer.new(limited_bank(release_ms: 1.0), sounds, mixer)
+        first = (player.trigger("tap") || fail "Expected a bank voice").voice
+        result = player.trigger("tap") || fail "Expected a replacement"
+        result.replaced.should eq(first)
+        mixer.gain(first, 0.5)
+        output = [] of Float32
+        while output.size < 192
+          output.concat(render(mixer, frames))
+        end
+        output[0].should eq(0.625_f32)
+        output[48].should be_close(0.5625, 0.0001)
+        output[96].should eq(0.5_f32)
+        mixer.drain_events.map(&.sample_frame).should eq([48_u64])
+      end
+    end
+
+    it "shares the clip budget with a later start while a release ends mid-block" do
+      mixer = A::Mixer.new(max_real_clips: 1)
+      player = A::SfxBankPlayer.new(limited_bank(release_ms: 1.0), sounds, mixer)
+      player.trigger("tap").should_not be_nil
+      player.trigger("tap", gain_scale: 0.1_f32).should_not be_nil
+      mixer.play(sounds["b"], at: 48_u64, priority: 10)
+      buffer = render(mixer, 96)
+      buffer.first.should eq(0.25_f32)
+      buffer[48].should be_close(0.125, 0.0001)
+      buffer[96].should eq(0.5_f32)
+    end
+
+    it "ends a stolen stream on the exact fade frame across render boundaries" do
+      file = stream_file
+      mixer = A::Mixer.new(max_voices: 2)
+      player = A::SfxBankPlayer.new(limited_bank(release_ms: 1.0), {"b" => sounds["b"]}, mixer, streams: {"a" => A::MusicStream.new(file.path)})
+      first = (player.trigger("tap") || fail "Expected a bank voice").voice
+      render(mixer, 5)
+      second = (player.trigger("tap") || fail "Expected a bank voice").voice
+      player.trigger("tap").should be_nil
+      player.last_skip.should eq("Mixer full")
+      render(mixer, 24).first.should eq(0.75_f32)
+      mixer.active?(first).should be_true
+      mixer.gain(first, 1) # The Sound tab reapplies distance gain after triggering.
+      buffer = render(mixer, 50)
+      buffer.first.should be_close(0.625, 0.0001)
+      buffer[48].should eq(0.5_f32)
+      mixer.active?(first).should be_false
+      mixer.active?(second).should be_true
+      mixer.drain_events.map { |e| {e.voice, e.kind.stopped?, e.sample_frame} }.should eq([{first, true, 53_u64}])
+    ensure
+      mixer.try(&.close)
+      file.try(&.delete)
+    end
+  end
+end

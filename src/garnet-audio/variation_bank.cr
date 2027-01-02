@@ -62,12 +62,18 @@ module Garnet::Audio
     max_voices : Int32 = 8,
     switch_parameter : String? = nil,
     switch_cases : Hash(String, Int32) = {} of String => Int32,
-    pattern : BankPattern? = nil do
+    pattern : BankPattern? = nil,
+    voice_policy : String = "reject",
+    voice_release_ms : Float64 = 0.0 do
+    VOICE_POLICIES = %w[reject stop_oldest stop_quietest]
+
     def validate : Nil
       raise ArgumentError.new("SFX group name cannot be empty") if name.strip.empty?
       raise ArgumentError.new("SFX group #{name} must have at least one variation") if entries.empty?
       raise ArgumentError.new("SFX group #{name} cooldown must be >= 0") if cooldown_seconds < 0.0
       raise ArgumentError.new("SFX group #{name} max_voices must be > 0") if max_voices <= 0
+      raise ArgumentError.new("Unknown SFX voice policy #{voice_policy}") unless VOICE_POLICIES.includes?(voice_policy)
+      raise ArgumentError.new("SFX voice release must be 0..60000 ms") unless (0.0..60000.0).includes?(voice_release_ms)
       pattern.try(&.validate)
       switch_cases.each do |key, idx|
         unless 0 <= idx < entries.size
@@ -91,6 +97,8 @@ module Garnet::Audio
         "max_voices"       => JSON::Any.new(max_voices.to_i64),
         "entries"          => JSON::Any.new(entries.map(&.to_json_any)),
       }
+      fields["voice_policy"] = JSON::Any.new(voice_policy) unless voice_policy == "reject"
+      fields["voice_release_ms"] = JSON::Any.new(voice_release_ms) unless voice_release_ms.zero?
       switch_parameter.try { |param| fields["switch_parameter"] = JSON::Any.new(param) }
       pattern.try { |settings| fields["pattern"] = settings.to_json_any }
       fields["switch_cases"] = JSON::Any.new(cases) unless cases.empty?
@@ -117,6 +125,8 @@ module Garnet::Audio
         pitch: parse_num(obj, "pitch", 1.0).to_f32,
         pitch_jitter: parse_num(obj, "pitch_jitter", 0.0).to_f32,
         cooldown_seconds: parse_num(obj, "cooldown_seconds", 0.0),
+        voice_policy: obj["voice_policy"]?.try { |v| v.as_s? || raise ArgumentError.new("Expected an SFX voice policy") } || "reject",
+        voice_release_ms: obj["voice_release_ms"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected a numeric SFX voice release") } || 0.0,
         max_voices: obj["max_voices"]?.try(&.as_i?) || 8,
         switch_parameter: obj["switch_parameter"]?.try(&.as_s?),
         switch_cases: cases,
@@ -176,8 +186,55 @@ module Garnet::Audio
     end
   end
 
+  class Mixer
+    # Private pattern voices have no public completion to queue. An immediate
+    # swap can reuse their slot even at the hard mixer limit.
+    # :nodoc:
+    def bank_slot_available?(prior : Voice?, release : UInt64) : Bool
+      return true if voice_available?
+      return false unless prior && release.zero?
+      private_bank_voice?(playback(prior))
+    end
+
+    private def private_bank_voice?(state)
+      (state.is_a?(Playback) && !state.notify?) || (state.is_a?(Streaming) && !!state.pattern)
+    end
+
+    # Prepare the new decoder before stopping or fading a working voice.
+    # :nodoc:
+    def play_bank_voice(sound : Sound | MusicStream, bus : Bus, gain : Float32, pitch : Float32, pan : Float32,
+                        notify : Bool, prior : Voice?, release : UInt64) : Voice
+      check_owner
+      check_bus(bus)
+      check_gain(gain)
+      check_pitch(pitch)
+      check_pan(pan)
+      raise Error.new("Mixer full") unless bank_slot_available?(prior, release)
+      old = prior.try { |id| playback(id) }
+      raise ArgumentError.new("Invalid bank voice") if old.is_a?(SourcePlayback)
+      state = if sound.is_a?(Sound)
+                Playback.new(sound, bus.index, @sample_clock, gain, pitch, pan, nil, notify: notify)
+              else
+                region = sound.frames.try { |frames| StreamRegion.new(0, frames) }
+                stream = Streaming.new(sound.path, sample_rate, bus.index, @sample_clock, gain, pan, false, 4096, nil, region)
+                stream.pitch_param.set(pitch.to_f64)
+                stream
+              end
+      if prior && old
+        if release.zero?
+          stop(prior, notify: !private_bank_voice?(old))
+        else
+          old.release = BankRelease.new(@sample_clock + release, release)
+        end
+      end
+      voice = reserve_voice
+      @voices[voice] = state
+      voice
+    end
+  end
+
   # One triggered variation result from `SfxBankPlayer#trigger`.
-  record BankPlayResult, voice : Voice, sound_id : String, entry_index : Int32, gain : Float32, pitch : Float32
+  record BankPlayResult, voice : Voice, sound_id : String, entry_index : Int32, gain : Float32, pitch : Float32, replaced : Voice? = nil
 
   # Stateful player for a `SfxBank` enforcing weighted no-repeat shuffle,
   # pitch/gain jitter, sample-clock cooldowns, voice limits, sequences and switches.
@@ -245,13 +302,11 @@ module Garnet::Audio
       end
     end
 
-    private def play_entry(sound : Sound, bus, gain, pitch, pan, notify)
-      @mixer.play(sound, bus: bus, gain: gain, pitch: pitch, pan: pan, notify: notify)
-    end
-
-    private def play_entry(stream : MusicStream, bus, gain, pitch, pan, notify)
-      region = stream.frames.try { |frames| StreamRegion.new(0, frames) }
-      @mixer.play_stream(stream.path, bus: bus, gain: gain, pitch: pitch, pan: pan, region: region)
+    private def replacement(group, voices)
+      case group.voice_policy
+      when "stop_oldest"   then voices.first
+      when "stop_quietest" then voices.min_by { |voice| @mixer.gain(voice) }
+      end
     end
 
     # Triggers group *group_name*, returning `nil` if suppressed by cooldown or
@@ -274,8 +329,11 @@ module Garnet::Audio
       end
 
       state.active_voices.select! { |voice| @mixer.active?(voice) }
-      return suppress("Group voice limit") if state.active_voices.size >= group.max_voices
-      return suppress("Mixer full") unless @mixer.voice_available?
+      if state.active_voices.size >= group.max_voices
+        prior = replacement(group, state.active_voices) || return suppress("Group voice limit")
+      end
+      release = (group.voice_release_ms * @mixer.sample_rate / 1000).round.to_u64
+      return suppress("Mixer full") unless @mixer.bank_slot_available?(prior, release)
 
       entry_idx = pick_entry_index(group, state, parameters, rng)
       entry = group.entries[entry_idx]
@@ -285,11 +343,13 @@ module Garnet::Audio
       gain = apply_jitter(group.gain * entry.gain * gain_scale, group.gain_jitter, rng).clamp(0_f32, 1_f32)
       pitch = apply_jitter(group.pitch * entry.pitch * pitch_scale, group.pitch_jitter, rng).clamp(0.1_f32, 4.0_f32)
 
-      voice = play_entry(sound, bus, gain, pitch, pan, notify)
+      voice = @mixer.play_bank_voice(sound, bus, gain, pitch, pan, notify, prior, release)
+      state.active_voices.delete(prior) if prior
+      state.sequence_index = entry_idx + 1 if group.mode.sequence?
       state.last_index = entry_idx
       state.last_played_frame = now
       state.active_voices << voice
-      BankPlayResult.new(voice, entry.sound, entry_idx, gain, pitch)
+      BankPlayResult.new(voice, entry.sound, entry_idx, gain, pitch, prior)
     end
 
     private def suppress(reason) : Nil
@@ -299,9 +359,7 @@ module Garnet::Audio
     private def pick_entry_index(group : SfxGroup, state : GroupState, parameters : Hash(String, String), rng) : Int32
       case group.mode
       in .sequence?
-        idx = state.sequence_index % group.entries.size
-        state.sequence_index = idx + 1
-        idx
+        state.sequence_index % group.entries.size
       in .switch?
         param = group.switch_parameter
         val = param ? parameters[param]? : nil

@@ -428,6 +428,40 @@ the mixer thread.
   `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
   lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
 
+### Choose which variation yields at the voice limit
+
+Set a group's `max_voices` alongside its `voice_policy`. For example, let
+new impacts replace old ones and give the outgoing sound a short fade.
+
+```json
+{
+  "entries": [{"sound": "impact.wav"}],
+  "max_voices": 4,
+  "voice_policy": "stop_oldest",
+  "voice_release_ms": 10
+}
+```
+
+- `reject` (default) skips the incoming trigger when the group is full.
+- `stop_oldest` replaces the earliest voice still playing in the group.
+- `stop_quietest` replaces the voice with the lowest current gain before
+  the bus fader. Ties favor replacing the oldest. This uses gain settings
+  including spatial adjustments, without scanning the recording for loudness.
+
+A single `SfxBankPlayer` shares each group's limit across its manual
+triggers and pattern runs, including both PCM and streamed entries.
+Separate players, including separate `Output#play_pattern` calls, have
+independent groups. Cooldown is checked before any replacement.
+`BankPlayResult#replaced` identifies the outgoing voice.
+
+`voice_release_ms` ranges from 0 (immediate, the default) to 60000.
+A fading voice leaves its group slot immediately and still occupies a
+mixer slot until the fade or the clip ends. The hard mixer limit includes
+pending completion events. An immediate replacement can reuse a private
+pattern slot. Allow headroom for fades and manual stop events, and drain
+events regularly. If no slot is available, the player reports `Mixer full`
+and keeps the current sound. A failed stream open also leaves it playing.
+
 ### Play a variation pattern
 
 A group in a `.sfxbank.json` asset can include a `pattern` object. This
