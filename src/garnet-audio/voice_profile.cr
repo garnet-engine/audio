@@ -22,7 +22,7 @@ module Garnet::Audio
                in Streaming      then Profile::AudioVoiceKind::Stream
                in SourcePlayback then Profile::AudioVoiceKind::Source
                end
-        status = if state.pending_clock || state.start > @sample_clock
+        status = if state.pending_clock || state.start > sample_clock
                    Profile::AudioVoiceState::Scheduled
                  elsif state.is_a?(Playback) && state.virtual?
                    Profile::AudioVoiceState::Virtual

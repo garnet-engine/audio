@@ -4,6 +4,14 @@ An owner-driven stereo mixer, optional default-device output and microphone
 capture. [Kino Device](https://github.com/kino-player/kino-device) provides
 the native miniaudio bridge. Use the mixer alone for headless and offline work.
 
+Each `Garnet::Audio::Mixer` renders through a [Kino Mixer](https://github.com/kino-player/kino-mixer)
+engine. The engine advances the sample clock, beat clocks and modulators once
+per render segment. Clock and modulator handles belong to the mixer that made
+them, including clocks passed to an `LfoBuilder`. Garnet keeps the owner-thread
+checks, asset loading, voice handles and routing. PCM playback shares Kino's
+interpolation, occlusion filter and voice budget. The master uses Garnet's
+existing hard clipping so a second soft clip never changes the output.
+
 `shards install` builds the bridge automatically. If you skipped postinstall
 scripts, run this from the project that installed the shards.
 
