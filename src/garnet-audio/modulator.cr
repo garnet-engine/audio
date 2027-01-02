@@ -1,40 +1,9 @@
 module Garnet::Audio
   alias LfoWaveform = Kino::DSP::LfoWaveform
+  alias ModulatorMapping = Kino::DSP::ModulatorMapping
 
   # Handle to a modulator (`LfoModulator` or `TweenerModulator`) owned by a `Mixer`.
   record ModulatorHandle, mixer_id : UInt64, id : ModulatorId
-
-  # Maps a modulator's output range onto a target parameter range with optional easing.
-  struct ModulatorMapping
-    getter input_min : Float64
-    getter input_max : Float64
-    getter output_min : Float64
-    getter output_max : Float64
-    getter easing : Easing
-
-    def initialize(input_min : Number = -1.0, input_max : Number = 1.0,
-                   output_min : Number = 0.0, output_max : Number = 1.0,
-                   @easing : Easing = Easing.linear)
-      @input_min = input_min.to_f64
-      @input_max = input_max.to_f64
-      @output_min = output_min.to_f64
-      @output_max = output_max.to_f64
-      validate_bounds
-    end
-
-    def map(value : Float64) : Float64
-      progress = ((value - @input_min) / (@input_max - @input_min)).clamp(0.0, 1.0)
-      eased = @easing.apply(progress)
-      @output_min + (@output_max - @output_min) * eased
-    end
-
-    private def validate_bounds : Nil
-      unless @input_min.finite? && @input_max.finite? && @output_min.finite? && @output_max.finite?
-        raise ArgumentError.new("ModulatorMapping bounds must be finite")
-      end
-      raise ArgumentError.new("ModulatorMapping input_min and input_max cannot be equal") if @input_min == @input_max
-    end
-  end
 
   # Base class for real-time control-rate / sample-rate parameter modulators.
   abstract class Modulator

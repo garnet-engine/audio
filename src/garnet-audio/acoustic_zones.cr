@@ -1,32 +1,32 @@
 module Garnet::Audio
-  # A sphere or axis-aligned box in listener world coordinates. The edge
-  # band is measured inward, so adjacent rooms never leak across the wall.
+  # A sphere or axis-aligned box in listener world coordinates, delegating
+  # zone math to `Kino::Mixer::AcousticZone` while keeping `Position` coordinates.
   struct AcousticZone
     getter snapshot : String, center : Position, radius : Float64?, half_size : Position?
     getter fade : Float64, priority : Int32
+    @inner : Kino::Mixer::AcousticZone
 
     def initialize(@snapshot, @center, *, @radius = nil, @half_size = nil, @fade = 0.0, @priority = 0)
-      raise ArgumentError.new("Expected a finite zone center") unless center.finite?
-      raise ArgumentError.new("Choose exactly one of radius and half_size") if radius.nil? == half_size.nil?
-      extent = radius || begin
-        size = half_size || raise ArgumentError.new("Expected zone dimensions")
+      raise ArgumentError.new("Expected a finite zone center") unless @center.finite?
+      if size = @half_size
         raise ArgumentError.new("Invalid box size") unless size.finite?
-        {size.x, size.y, size.z}.min
       end
-      raise ArgumentError.new("Expected positive zone dimensions") unless extent.finite? && extent > 0
-      raise ArgumentError.new("Zone fade must fit inside the zone") unless 0 <= fade <= extent
+      @inner = Kino::Mixer::AcousticZone.new(
+        @snapshot,
+        @center.to_kino_vec3,
+        radius: @radius,
+        half_size: @half_size.try(&.to_kino_vec3),
+        fade: @fade,
+        priority: @priority,
+      )
     end
 
     def weight(point : Position) : Float64
-      x, y, z = (point.x - center.x).abs, (point.y - center.y).abs, (point.z - center.z).abs
-      depth = if size = half_size
-                {size.x - x, size.y - y, size.z - z}.min
-              else
-                radius.as(Float64) - ::Math.hypot(::Math.hypot(x, y), z)
-              end
-      return 0.0 if depth < 0
-      return 1.0 if depth >= fade
-      depth / fade
+      @inner.weight(point.to_kino_vec3)
+    end
+
+    protected def kino_zone : Kino::Mixer::AcousticZone
+      @inner
     end
 
     def to_json_any : JSON::Any
@@ -58,16 +58,16 @@ module Garnet::Audio
     end
   end
 
+  # Priority-layered acoustic zone map delegating weight evaluation to
+  # `Kino::Mixer::AcousticMap`.
   class AcousticMap
     getter outside : String, transition_ms : Float64
     @zones : Hash(String, AcousticZone)
-    @layers : Array(Array(AcousticZone))
+    @inner : Kino::Mixer::AcousticMap
 
     def initialize(@outside, zones : Hash(String, AcousticZone), @transition_ms = 100.0)
-      raise ArgumentError.new("Zone transition must be 0..60000 ms") unless 0 <= transition_ms <= 60000
-      raise ArgumentError.new("Name each acoustic zone") if zones.keys.any?(&.strip.empty?)
       @zones = zones.dup
-      @layers = @zones.values.group_by(&.priority).to_a.sort_by(&.first).reverse!.map(&.last)
+      @inner = Kino::Mixer::AcousticMap.new(@outside, @zones.transform_values(&.kino_zone), @transition_ms)
     end
 
     def zones
@@ -84,33 +84,15 @@ module Garnet::Audio
       end
     end
 
-    # Keep zero weights so leaving a partial snapshot restores every control
-    # it touched, while unrelated automation remains independent.
     def weights(listeners : Enumerable(Listener), result = {} of String => Float64)
-      result.clear
-      result[outside] = 0.0
-      @zones.each_value { |zone| result[zone.snapshot] = 0.0 }
-      count = 0
-      listeners.each do |listener|
-        accumulate(result, listener.position)
-        count += 1
+      kino_listeners = listeners.map do |listener|
+        Kino::Mixer::Spatial::Listener.new(
+          listener.position.to_kino_vec3,
+          forward: Kino::Mixer::Vec3.new(0_f32, 0_f32, -1_f32),
+          right: listener.right.to_kino_vec3,
+        )
       end
-      result[outside] = 1.0 if count.zero?
-      result.transform_values! { |weight| weight / count } if count > 1
-      result
-    end
-
-    private def accumulate(result, position)
-      remaining = 1.0
-      @layers.each do |layer|
-        total = layer.sum(0.0, &.weight(position))
-        next if total.zero?
-        scale = remaining / {1.0, total}.max
-        layer.each { |zone| result[zone.snapshot] += scale * zone.weight(position) }
-        return if total >= 1.0
-        remaining *= 1.0 - total
-      end
-      result[outside] += remaining
+      @inner.weights(kino_listeners, result)
     end
 
     def to_json_any

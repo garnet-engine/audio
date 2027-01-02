@@ -34,3 +34,7 @@ dependencies:
   kino-mixer:
     github: kino-player/kino-mixer
     branch: main
+  # Procedural SoundPatch compilation, presets, probes, streams, and streaming synthesis.
+  melody-bay:
+    github: kino-player/melody-bay
+    branch: main
