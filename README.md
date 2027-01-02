@@ -421,12 +421,29 @@ the mixer thread.
   and `Audio.occlusion_params(occlusion)` compute radial Doppler pitch shift
   and low-pass attenuation curves.
 - **Sound Variation Banks (`garnet-sfx-bank-v1`, `.sfxbank.json`):** `SfxBank`
-  and `SfxBankPlayer` play grouped variations with weighted no-repeat shuffle,
+  and `SfxBankPlayer` play grouped variations with weighted draws and shuffle cycles,
   pitch/gain jitter, sample-clock cooldowns, voice limits, scripted sequences,
   and parameter-switch triggers.
 - **Time-Synced Adaptive Music Stems (`garnet-adaptive-music-v1`, `.music.json`):**
   `AdaptiveMusic` and `AdaptiveMusicPlayer` play looping stems in sample-accurate
   lockstep and schedule bar-quantized equal-power crossfades between gameplay states.
+
+### Control how often a variation repeats
+
+Use `mode: "shuffle"` to hear every entry once per cycle. A higher weight
+makes an entry more likely to play early in the cycle. Use
+`mode: "weighted_no_repeat"` when a higher weight should also make the entry
+play more often. In either mode, `avoid_last` excludes the last N successful
+entry choices, including across shuffle boundaries. It defaults to one.
+For instance, a group with four entries and `avoid_last: 2` leaves at least
+two other hits between plays of an entry.
+
+The saved count must be a positive integer. `SfxGroup#repeat_window` caps it
+at the number of entries minus one so even a single-entry bank can play.
+Random, sequence and switch ignore this setting. Entries that share a clip
+keep separate identities. Manual triggers and patterns on the same
+`SfxBankPlayer` share history within each group. Skipped triggers do not
+advance it.
 
 ### Choose which variation yields at the voice limit
 
