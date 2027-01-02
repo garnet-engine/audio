@@ -32,6 +32,10 @@ end
 
 require "./garnet-audio/sound"
 require "./garnet-audio/sound_source"
+# Require MelodyBay after `Sound` and `SoundSource` are defined so its
+# `garnet_bridge` registers `AudioBuffer.from_sound` and `GarnetSoundSource`.
+require "melody-bay"
+require "melody-bay/garnet_bridge"
 require "./garnet-audio/patch_source"
 require "./garnet-audio/tween"
 require "./garnet-audio/clock"

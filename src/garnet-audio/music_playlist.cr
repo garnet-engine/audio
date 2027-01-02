@@ -1,77 +1,8 @@
 require "json"
 
 module Garnet::Audio
-  # Entry and length use the recording's own beat grid. A nil length
-  # continues through the last decoded sample.
-  record MusicSection, name : String, sound : String, bpm : Float64,
-    entry_beats : Float64 = 0.0, length_beats : Float64? = nil,
-    fade_beats : Float64 = 0.0, curve : String = "equal_power" do
-    def validate
-      raise ArgumentError.new("Choose a section name and clip") if name.blank? || sound.blank?
-      raise ArgumentError.new("Invalid section tempo") unless bpm.finite? && bpm > 0
-      raise ArgumentError.new("Invalid entry beat") unless entry_beats.finite? && entry_beats >= 0
-      validate_fade
-      if (length = length_beats) && !(length.finite? && length > 0)
-        raise ArgumentError.new("Invalid section length")
-      end
-    end
-
-    private def validate_fade
-      raise ArgumentError.new("Invalid section fade") unless fade_beats.finite? && fade_beats >= 0
-      raise ArgumentError.new("Unknown section fade curve") unless MusicTransition::CURVES.includes?(curve)
-    end
-
-    def to_json_any
-      data = JSON.parse({name: name, sound: sound, bpm: bpm, entry_beats: entry_beats}.to_json)
-      data.as_h["fade_beats"] = JSON::Any.new(fade_beats) if fade_beats > 0
-      data.as_h["curve"] = JSON::Any.new(curve) if curve != "equal_power"
-      length_beats.try { |length| data.as_h["length_beats"] = JSON::Any.new(length) }
-      data
-    end
-
-    def self.from_json_any(data)
-      entry = data["entry_beats"]?
-      length = data["length_beats"]?
-      fade = data["fade_beats"]?
-      new(data["name"].as_s, data["sound"].as_s, number(data["bpm"]),
-        entry ? number(entry) : 0.0, length ? number(length) : nil,
-        fade ? number(fade) : 0.0, data["curve"]?.try(&.as_s) || "equal_power")
-    end
-
-    private def self.number(value)
-      value.as_f? || value.as_i64.to_f64
-    end
-  end
-
-  class MusicPlaylist
-    MAX_SECTIONS = 64
-
-    getter sections : Array(MusicSection)
-    getter? loop : Bool
-
-    def initialize(@sections : Array(MusicSection), @loop = false)
-      unless (1..MAX_SECTIONS).includes?(@sections.size)
-        raise ArgumentError.new("A playlist needs 1 to #{MAX_SECTIONS} sections")
-      end
-      names = Set(String).new
-      @sections.each do |section|
-        section.validate
-        raise ArgumentError.new("Duplicate section #{section.name}") unless names.add?(section.name)
-      end
-    end
-
-    def sounds
-      @sections.map(&.sound).uniq!
-    end
-
-    def to_json_any
-      JSON.parse({sections: @sections.map(&.to_json_any), loop: @loop}.to_json)
-    end
-
-    def self.from_json_any(data)
-      new(data["sections"].as_a.map { |item| MusicSection.from_json_any(item) }, data["loop"]?.try(&.as_bool) || false)
-    end
-  end
+  alias MusicSection = Kino::Mixer::MusicSection
+  alias MusicPlaylist = Kino::Mixer::MusicPlaylist
 
   # One mixer voice, with all files opened before playback. Boundaries
   # split the output buffer directly, independent of the game update rate.

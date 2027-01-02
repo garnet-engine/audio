@@ -303,7 +303,7 @@ module Garnet::Audio
     end
   end
 
-  alias MixTarget = String | SendTarget | InsertTarget
+  alias MixTarget = Kino::Mixer::MixTarget
 
   # Sparse mixer state. Old gain-only snapshots still load unchanged.
   record MixerSnapshot, name : String, bus_gains : Hash(String, Float32),

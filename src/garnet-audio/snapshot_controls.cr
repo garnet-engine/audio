@@ -1,6 +1,7 @@
 module Garnet::Audio
-  record SendTarget, bus : String, target : String
-  record InsertTarget, bus : String, index : Int32, type : String, param : String
+  alias SendTarget = Kino::Mixer::SendTarget
+  alias InsertTarget = Kino::Mixer::InsertTarget
+  alias ControlRamp = Kino::Mixer::ControlRamp
 end
 
 # Controls are bound once while the rack is built. Buffer sizes, impulse
@@ -9,7 +10,6 @@ abstract class Kino::DSP::Processor
   private record Lane, parameter : Garnet::Audio::Parameter, write : Proc(Float64, Nil)
   @lanes = {} of String => Lane
   @ramping = false
-  getter control_type = ""
 
   # :nodoc:
   def bind_control(@control_type : String, name : String, initial : Float64, &write : Float64 -> Nil)
