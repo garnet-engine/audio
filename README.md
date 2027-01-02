@@ -7,7 +7,8 @@ the native miniaudio bridge. Use the mixer alone for headless and offline work.
 Each `Garnet::Audio::Mixer` is a `Kino::Audio::Session`.
 [Kino Mixer](https://github.com/kino-player/kino-mixer) owns the stereo
 render loop, routing, clocks, modulation, voice limits, snapshots, bank
-patterns and adaptive music. [Kino](https://github.com/kino-player/kino)
+patterns, adaptive music, multi-listener placement and acoustic transitions.
+[Kino](https://github.com/kino-player/kino)
 connects the session to file, byte and IO decoders. Garnet supplies content
 sources, engine errors, deferred release on the owner thread, profiling and
 game integration. Existing handles belong to the mixer that created them.
@@ -116,6 +117,9 @@ The optional scene binding supplies listener-relative gain and pan. Platform
 device-change orchestration remains open. [Scene binding](../audio-scene)
 
 ### Positional audio without a scene
+
+Garnet forwards world vectors to Kino Mixer for both direct and queued
+playback. Positions retain their double precision when saved in acoustic maps.
 
 Create a `SpatialMixer` over a `Mixer`, set its `listeners`, and play sounds
 with a world-space `Position` and audible range. Each listener supplies a

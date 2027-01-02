@@ -697,15 +697,10 @@ module Garnet::Audio
 
     private def play_at(command : Output::Op::PlayAt) : Nil
       cue = command.cue
-      level, pan = @spatial.mix_at(command.position, command.range, command.falloff)
-      if (level.zero? && !command.looping) || @mixer.voice_count >= command.voice_limit || !@mixer.voice_available?
-        @finished << CueFinished.new(cue, :skipped)
-        return
-      end
-      loop_frames = command.looping ? {0, command.sound.frames} : nil
       track(cue) do
-        @mixer.play(command.sound, bus(command.channel), command.gain * level, command.pitch, pan,
-          at: start(command.delay), loop_frames: loop_frames, priority: command.priority)
+        @spatial.play(command.sound, position: command.position, range: command.range, bus: bus(command.channel),
+          gain: command.gain, pitch: command.pitch, at: start(command.delay), falloff: command.falloff,
+          priority: command.priority, loop: command.looping, voice_limit: command.voice_limit)
       end
       @placements[cue.id] = Placement.new(command.position, command.range, command.gain, command.falloff) if @voices.has_key?(cue.id)
     end
@@ -720,9 +715,7 @@ module Garnet::Audio
     end
 
     private def apply_placement(voice : Voice, placement : Placement) : Nil
-      level, pan = @spatial.mix_at(placement.position, placement.range, placement.falloff)
-      @mixer.gain(voice, placement.gain * level)
-      @mixer.pan(voice, pan)
+      @spatial.place(voice, position: placement.position, range: placement.range, gain: placement.gain, falloff: placement.falloff)
     end
 
     private def expect_listeners(count : Int32) : Nil
@@ -753,7 +746,10 @@ module Garnet::Audio
     end
 
     private def track(cue : Cue, &) : Nil
-      voice = yield
+      unless voice = yield
+        @finished << CueFinished.new(cue, :skipped)
+        return
+      end
       @voices[cue.id] = voice
       @cues[voice] = cue
     rescue ex

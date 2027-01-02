@@ -24,3 +24,22 @@ describe Garnet::Audio::Mixer do
     session.close
   end
 end
+
+describe Garnet::Audio::SpatialMixer do
+  it "keeps a game loop in phase when the listener moves into range" do
+    mixer = Garnet::Audio::Mixer.new
+    stage = Garnet::Audio::SpatialMixer.new(mixer)
+    clip = Garnet::Audio::Sound.new(Slice[0.25_f32, 0.25_f32, -0.5_f32, -0.5_f32])
+    point = Garnet::Math::Vec3.new(4, 0, 0)
+    voice = stage.play(clip, position: point, loop: true) || fail "Missing loop"
+    block = Slice(Float32).new(6)
+    mixer.render(block)
+    block.all?(&.zero?).should be_true
+    stage.listeners = [Garnet::Audio::Listener.from_yaw(point, 0)]
+    stage.place(voice, position: point)
+    mixer.render(block)
+    block.should eq(Slice[-0.5_f32, -0.5_f32, 0.25_f32, 0.25_f32, -0.5_f32, -0.5_f32])
+  ensure
+    mixer.try(&.close)
+  end
+end
