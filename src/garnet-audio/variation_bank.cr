@@ -9,6 +9,7 @@ module Garnet::Audio
     Random
     Sequence
     Switch
+    Shuffle
 
     def wire_name : String
       to_s.underscore
@@ -19,6 +20,7 @@ module Garnet::Audio
       when "weighted_no_repeat" then WeightedNoRepeat
       when "random"             then Random
       when "sequence"           then Sequence
+      when "shuffle"            then Shuffle
       when "switch"             then Switch
       else                           raise ArgumentError.new("Unknown SFX selection mode #{name}")
       end
@@ -64,8 +66,16 @@ module Garnet::Audio
     switch_cases : Hash(String, Int32) = {} of String => Int32,
     pattern : BankPattern? = nil,
     voice_policy : String = "reject",
-    voice_release_ms : Float64 = 0.0 do
+    voice_release_ms : Float64 = 0.0,
+    avoid_last : Int32 = 1 do
     VOICE_POLICIES = %w[reject stop_oldest stop_quietest]
+
+    # Keep the configured window when entries are removed, but always
+    # leave at least one entry playable.
+    def repeat_window : Int32
+      return 0 unless mode.weighted_no_repeat? || mode.shuffle?
+      ::Math.min(avoid_last, entries.size - 1)
+    end
 
     def validate : Nil
       raise ArgumentError.new("SFX group name cannot be empty") if name.strip.empty?
@@ -74,6 +84,7 @@ module Garnet::Audio
       raise ArgumentError.new("SFX group #{name} max_voices must be > 0") if max_voices <= 0
       raise ArgumentError.new("Unknown SFX voice policy #{voice_policy}") unless VOICE_POLICIES.includes?(voice_policy)
       raise ArgumentError.new("SFX voice release must be 0..60000 ms") unless (0.0..60000.0).includes?(voice_release_ms)
+      raise ArgumentError.new("SFX avoid_last must be positive") unless avoid_last > 0
       pattern.try(&.validate)
       switch_cases.each do |key, idx|
         unless 0 <= idx < entries.size
@@ -97,6 +108,7 @@ module Garnet::Audio
         "max_voices"       => JSON::Any.new(max_voices.to_i64),
         "entries"          => JSON::Any.new(entries.map(&.to_json_any)),
       }
+      fields["avoid_last"] = JSON::Any.new(avoid_last.to_i64) unless avoid_last == 1
       fields["voice_policy"] = JSON::Any.new(voice_policy) unless voice_policy == "reject"
       fields["voice_release_ms"] = JSON::Any.new(voice_release_ms) unless voice_release_ms.zero?
       switch_parameter.try { |param| fields["switch_parameter"] = JSON::Any.new(param) }
@@ -127,6 +139,7 @@ module Garnet::Audio
         cooldown_seconds: parse_num(obj, "cooldown_seconds", 0.0),
         voice_policy: obj["voice_policy"]?.try { |v| v.as_s? || raise ArgumentError.new("Expected an SFX voice policy") } || "reject",
         voice_release_ms: obj["voice_release_ms"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected a numeric SFX voice release") } || 0.0,
+        avoid_last: parse_avoid_last(obj["avoid_last"]?),
         max_voices: obj["max_voices"]?.try(&.as_i?) || 8,
         switch_parameter: obj["switch_parameter"]?.try(&.as_s?),
         switch_cases: cases,
@@ -134,6 +147,13 @@ module Garnet::Audio
       )
       group.validate
       group
+    end
+
+    private def self.parse_avoid_last(value : JSON::Any?) : Int32
+      return 1 unless value
+      count = value.as_i64?
+      raise ArgumentError.new("Invalid SFX avoid_last") unless count && 1 <= count <= Int32::MAX
+      count.to_i
     end
 
     private def self.parse_num(obj : Hash(String, JSON::Any), key : String, default : Float64) : Float64
@@ -240,7 +260,27 @@ module Garnet::Audio
   # pitch/gain jitter, sample-clock cooldowns, voice limits, sequences and switches.
   class SfxBankPlayer
     private class GroupState
-      property last_index : Int32? = nil
+      getter last_draw : Array(Int64)
+      getter draws = 0_i64
+
+      def initialize(group : SfxGroup)
+        @last_draw = Array.new(group.repeat_window > 0 ? group.entries.size : 0, 0_i64)
+      end
+
+      def record_draw(index)
+        return if @last_draw.empty?
+        @draws += 1
+        @last_draw[index] = @draws
+      end
+
+      # Draw numbers are one-based. Shuffle excludes the current cycle
+      # as well as any recent entries from the previous cycle.
+      def cutoff(group)
+        window = group.repeat_window
+        window = ::Math.max(window, draws % group.entries.size) if group.mode.shuffle?
+        ::Math.max(0_i64, draws - window)
+      end
+
       property sequence_index : Int32 = 0
       property last_played_frame : UInt64? = nil
       getter active_voices = [] of Voice
@@ -320,7 +360,7 @@ module Garnet::Audio
     def attempt(group_name, parameters, gain_scale, pan, rng, *, notify : Bool, pitch_scale : Float32 = 1_f32) : BankPlayResult?
       group = @bank.groups[group_name]? || raise ArgumentError.new("Unknown SFX group #{group_name}")
       @last_skip = nil
-      state = @states[group_name] ||= GroupState.new
+      state = @states[group_name] ||= GroupState.new(group)
       now = @mixer.sample_clock
 
       if group.cooldown_seconds > 0.0 && (last = state.last_played_frame)
@@ -346,7 +386,7 @@ module Garnet::Audio
       voice = @mixer.play_bank_voice(sound, bus, gain, pitch, pan, notify, prior, release)
       state.active_voices.delete(prior) if prior
       state.sequence_index = entry_idx + 1 if group.mode.sequence?
-      state.last_index = entry_idx
+      state.record_draw(entry_idx)
       state.last_played_frame = now
       state.active_voices << voice
       BankPlayResult.new(voice, entry.sound, entry_idx, gain, pitch, prior)
@@ -364,26 +404,27 @@ module Garnet::Audio
         param = group.switch_parameter
         val = param ? parameters[param]? : nil
         (val && group.switch_cases[val]?) || 0
-      in .random?
-        pick_weighted(group.entries, rng, exclude: nil)
-      in .weighted_no_repeat?
-        exclude = group.entries.size > 1 ? state.last_index : nil
-        pick_weighted(group.entries, rng, exclude: exclude)
+      in .random?, .weighted_no_repeat?, .shuffle?
+        pick_weighted(group.entries, rng, state.last_draw, state.cutoff(group))
       end
     end
 
-    private def pick_weighted(entries : Array(VariationEntry), rng, *, exclude : Int32?) : Int32
+    private def pick_weighted(entries, rng, last_draw, cutoff) : Int32
       total = 0.0
-      entries.each_with_index { |entry, idx| total += entry.weight unless idx == exclude }
+      entries.each_with_index do |entry, idx|
+        total += entry.weight if last_draw.empty? || last_draw[idx] <= cutoff
+      end
       return 0 if total <= 0.0
       roll = rng.rand * total
       accum = 0.0
+      last = 0
       entries.each_with_index do |entry, idx|
-        next if idx == exclude
+        next unless last_draw.empty? || last_draw[idx] <= cutoff
+        last = idx
         accum += entry.weight
         return idx if roll <= accum
       end
-      entries.size - 1
+      last
     end
 
     private def apply_jitter(base : Float32, jitter : Float32, rng) : Float32
