@@ -213,10 +213,10 @@ module Garnet::Audio
       old = prior.try { |id| playback(id) }
       raise ArgumentError.new("Invalid bank voice") if old.is_a?(SourcePlayback)
       state = if sound.is_a?(Sound)
-                Playback.new(sound, bus.index, @sample_clock, gain, pitch, pan, nil, notify: notify)
+                Playback.new(sound, bus.index, sample_clock, gain, pitch, pan, nil, notify: notify)
               else
                 region = sound.frames.try { |frames| StreamRegion.new(0, frames) }
-                stream = Streaming.new(sound.path, sample_rate, bus.index, @sample_clock, gain, pan, false, 4096, nil, region)
+                stream = Streaming.new(sound.path, sample_rate, bus.index, sample_clock, gain, pan, false, 4096, nil, region)
                 stream.pitch_param.set(pitch.to_f64)
                 stream
               end
@@ -224,7 +224,7 @@ module Garnet::Audio
         if release.zero?
           stop(prior, notify: !private_bank_voice?(old))
         else
-          old.release = BankRelease.new(@sample_clock + release, release)
+          old.release = BankRelease.new(sample_clock + release, release)
         end
       end
       voice = reserve_voice

@@ -3,18 +3,7 @@ module Garnet::Audio
     # Priority is resolved once per render segment. A slot is claimed only
     # for frames the clip actually plays, so delayed starts, silent gain
     # ramps and natural completions can release capacity inside the buffer.
-    private class ClipBudget
-      private record Candidate, voice : Voice, clip : Playback, offset : Int32, priority : Int32, gain : Float64
-
-      getter limit : Int32
-      @ranked = [] of Candidate
-      @used = Slice(Int32).empty
-      @full_frames = 0
-
-      def initialize(@limit : Int32)
-        raise ArgumentError.new("Real clip limit must be positive") unless @limit > 0
-      end
-
+    private class ClipBudget < Kino::Mixer::VoiceBudget(Tuple(Voice, Playback, Int32))
       # Walk from the master towards sources. Keep pre-fader paths audible
       # and allow automation to open a currently silent route mid-buffer.
       private def weight(group, buses)
@@ -32,35 +21,11 @@ module Garnet::Audio
 
       def prepare(frames, order, buses)
         order.reverse_each { |idx| buses[idx].clip_weight = weight(buses[idx], buses) }
-        @used = Slice(Int32).new(frames) if @used.size < frames
-        @used[0, frames].fill(0)
-        @full_frames = 0
+        super(frames)
       end
 
       def add(voice, clip, offset, group)
-        @ranked << Candidate.new(voice, clip, offset, clip.priority || group.clip_priority, clip.gain_param.value * group.clip_weight)
-      end
-
-      def each(&)
-        @ranked.sort! do |a, b|
-          order = b.priority <=> a.priority
-          order = b.gain <=> a.gain if order == 0
-          order == 0 ? a.voice.serial <=> b.voice.serial : order
-        end
-        @ranked.each { |entry| yield entry.voice, entry.clip, entry.offset }
-      ensure
-        @ranked.clear
-      end
-
-      def full?(frames) : Bool
-        @full_frames == frames
-      end
-
-      def claim(index, gain) : Bool
-        return false if gain.zero? || @used[index] >= @limit
-        @used[index] += 1
-        @full_frames += 1 if @used[index] == @limit
-        true
+        enqueue({voice, clip, offset}, voice.serial, clip.priority || group.clip_priority, clip.gain_param.value * group.clip_weight)
       end
     end
 

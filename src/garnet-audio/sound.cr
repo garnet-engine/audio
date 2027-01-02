@@ -2,26 +2,13 @@ module Garnet::Audio
   # Stores an owned copy of raw interleaved stereo PCM samples at a fixed rate in Hz.
   # Encoded audio streams (WAV, AIFF, CAF, FLAC, MP3, Ogg Vorbis, Opus, AAC, M4A/ALAC)
   # are decoded to raw PCM by `Kino::Audio`.
-  class Sound
-    getter sample_rate : Int32
-    @samples : Slice(Float32)
-
-    def initialize(samples : Slice(Float32), @sample_rate = SAMPLE_RATE)
+  class Sound < Kino::Mixer::Sound
+    def initialize(samples : Slice(Float32), sample_rate = SAMPLE_RATE)
       Audio.check_rate(sample_rate)
       unless !samples.empty? && samples.size.even? && samples.all? { |sample| sample.finite? && sample.abs <= 1_f32 }
         raise ArgumentError.new("Sound requires nonempty interleaved stereo samples in [-1, 1]")
       end
-      @samples = samples.dup
-    end
-
-    def frames : Int32
-      @samples.size // 2
-    end
-
-    # A read-only view of the interleaved stereo samples, for waveform
-    # display and analysis.
-    def samples : Slice(Float32)
-      Slice.new(@samples.to_unsafe, @samples.size, read_only: true)
+      super(samples, sample_rate)
     end
 
     # Decodes an encoded audio `IO` stream into bounded stereo PCM via `Kino::Audio`.
@@ -48,10 +35,6 @@ module Garnet::Audio
     # ```
     def self.load(source : Content::Source, sample_rate : Int32 = SAMPLE_RATE, max_frames : Int32 = 2_880_000) : Sound
       source.open { |io| decode(io, sample_rate: sample_rate, max_frames: max_frames) }
-    end
-
-    protected def sample(frame : Int32, channel : Int32) : Float32
-      @samples[frame * 2 + channel]
     end
   end
 

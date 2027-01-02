@@ -136,23 +136,7 @@ module Garnet::Audio
 
     private module Occlusion
       getter occlusion_param = Parameter.new(0.0, min: 0.0, max: 1.0)
-      @occ_l = 0_f32
-      @occ_r = 0_f32
-
-      def filter(sample_l, sample_r, occlusion, rate)
-        if occlusion > 1e-4_f32
-          occ_gain, cutoff = Audio.occlusion_params(occlusion)
-          alpha = (1.0 - ::Math.exp(-2.0 * ::Math::PI * cutoff / rate.to_f64)).to_f32.clamp(0_f32, 1_f32)
-          @occ_l += (sample_l - @occ_l) * alpha
-          @occ_r += (sample_r - @occ_r) * alpha
-          sample_l = @occ_l * occ_gain
-          sample_r = @occ_r * occ_gain
-        else
-          @occ_l = sample_l
-          @occ_r = sample_r
-        end
-        {sample_l, sample_r}
-      end
+      include Kino::Mixer::StereoPlayback
     end
 
     # Independent of gain automation so a spatial update cannot cancel a fade.
@@ -666,30 +650,32 @@ module Garnet::Audio
 
     alias VoiceState = Playback | Streaming | SourcePlayback
 
-    @@next_id = Atomic(UInt64).new(1)
-    @id : UInt64 = @@next_id.add(1_u64)
+    @engine : Kino::Mixer::Engine
+    @id : UInt64
     @next_voice = 0_u64
-    @next_clock = 0_u32
-    @next_modulator = 0_u32
     @owner = Thread.current
     @buses = [Group.new(-1, 1_f32)]
     @bus_order = [0]
     @solo_active = false
     @voices = {} of Voice => VoiceState
-    @clocks = {} of ClockId => Clock
-    @modulators = {} of ModulatorId => Modulator
+    @clocks : Hash(ClockId, Clock)
+    @modulators : Hash(ModulatorId, Modulator)
     @events = [] of Completion
     @spare_events = [] of Completion
     @finished = [] of Completion
     @patterns = [] of BankPlayback
     getter sample_rate : Int32
-    getter sample_clock = 0_u64
+    delegate sample_clock, to: @engine
 
     DEFAULT_MAX_VOICES = 128
 
     def initialize(@sample_rate = SAMPLE_RATE, @max_voices : Int32 = DEFAULT_MAX_VOICES, *, max_real_clips : Int32? = nil)
       Audio.check_rate(sample_rate)
       raise ArgumentError.new("Audio mixer requires a positive voice limit") unless @max_voices > 0
+      @engine = Kino::Mixer::Engine.new(sample_rate: sample_rate, soft_clip: false)
+      @id = @engine.mixer_id
+      @clocks = @engine.clocks
+      @modulators = @engine.modulators
       self.max_real_clips = max_real_clips if max_real_clips
     end
 
@@ -751,42 +737,31 @@ module Garnet::Audio
     # --- Musical / Beat Clocks ---
 
     def add_clock(speed : ClockSpeed, *, ticking : Bool = true) : ClockHandle
-      check_owner
-      @next_clock += 1_u32
-      clock_id = @next_clock
-      @clocks[clock_id] = Clock.new(clock_id, speed, ticking: ticking)
-      ClockHandle.new(@id, clock_id)
+      control { @engine.add_clock(speed, ticking: ticking) }
     end
 
     def clock_time(clock : ClockHandle) : ClockTime
-      check_owner
-      lookup_clock(clock).time
+      control { @engine.clock_time(clock) }
     end
 
     def clock_ticking?(clock : ClockHandle) : Bool
-      check_owner
-      lookup_clock(clock).ticking?
+      control { @engine.clock_ticking?(clock) }
     end
 
     def clock_start(clock : ClockHandle) : Nil
-      check_owner
-      lookup_clock(clock).start
+      control { @engine.clock_start(clock) }
     end
 
     def clock_pause(clock : ClockHandle) : Nil
-      check_owner
-      lookup_clock(clock).pause
+      control { @engine.clock_pause(clock) }
     end
 
     def clock_stop(clock : ClockHandle) : Nil
-      check_owner
-      lookup_clock(clock).stop
+      control { @engine.clock_stop(clock) }
     end
 
     def clock_set_speed(clock : ClockHandle, speed : ClockSpeed, tween : Tween = Tween.instant) : Nil
-      check_owner
-      validate_tween(tween)
-      lookup_clock(clock).set_speed(speed, tween, @sample_clock, @sample_rate)
+      control { @engine.clock_set_speed(clock, speed, tween) }
     end
 
     # --- Modulators ---
@@ -794,48 +769,30 @@ module Garnet::Audio
     def add_lfo(waveform : LfoWaveform = LfoWaveform::Sine, frequency : Float64 = 1.0,
                 amplitude : Float64 = 1.0, offset : Float64 = 0.0, phase : Float64 = 0.0,
                 *, clock : ClockHandle? = nil, cycles_per_tick : Float64 = 1.0) : ModulatorHandle
-      check_owner
-      clock_id = if handle = clock
-                   lookup_clock(handle).id
-                 end
-      mod = LfoModulator.new(
-        waveform: waveform,
-        frequency: frequency,
-        amplitude: amplitude,
-        offset: offset,
-        starting_phase: phase,
-        clock_id: clock_id,
-        cycles_per_tick: cycles_per_tick,
-      )
-      register_modulator(mod)
+      control { @engine.add_lfo(waveform, frequency, amplitude, offset, phase, clock: clock, cycles_per_tick: cycles_per_tick) }
     end
 
     def add_lfo(builder : LfoBuilder) : ModulatorHandle
-      check_owner
-      if cid = builder.clock_id
-        raise Error.new("Audio clock does not belong to this mixer") unless @clocks.has_key?(cid)
-      end
-      register_modulator(builder.build)
+      control { @engine.add_lfo(builder) }
     end
 
     def add_tweener(initial_value : Float64 = 0.0) : ModulatorHandle
-      check_owner
-      register_modulator(TweenerModulator.new(initial_value))
+      control { @engine.add_tweener(initial_value) }
     end
 
     def modulator_value(mod : ModulatorHandle) : Float64
-      check_owner
-      lookup_modulator(mod).value
+      control { @engine.modulator_value(mod) }
     end
 
     def set_modulator_value(mod : ModulatorHandle, value : Float64, tween : Tween = Tween.instant) : Nil
+      control { @engine.set_modulator_value(mod, value, tween) }
+    end
+
+    private def control(&)
       check_owner
-      validate_tween(tween)
-      instance = lookup_modulator(mod)
-      unless instance.is_a?(TweenerModulator)
-        raise ArgumentError.new("Only TweenerModulator supports set_modulator_value")
-      end
-      instance.set(value, tween, @sample_clock, @sample_rate)
+      yield
+    rescue ex : Kino::Mixer::ControlError
+      raise Error.new(ex.message)
     end
 
     def bind_voice_gain(voice : Voice, mod : ModulatorHandle,
@@ -930,7 +887,7 @@ module Garnet::Audio
       validate_tween(tween)
       route = @buses[from_bus.index].find_send(to_bus.index)
       raise ArgumentError.new("No send exists between the specified buses") unless route
-      route.gain_param.tween_to(gain_f.to_f64, tween, @sample_clock, @sample_rate)
+      route.gain_param.tween_to(gain_f.to_f64, tween, sample_clock, @sample_rate)
     end
 
     def remove_send(from_bus : Bus, to_bus : Bus) : Nil
@@ -1047,7 +1004,7 @@ module Garnet::Audio
       check_gain(gain_f)
       check_pan(pan_f)
       check_pitch(pitch_f)
-      start_frame, pending_clock = resolve_start_time(@sample_clock, start_time)
+      start_frame, pending_clock = resolve_start_time(sample_clock, start_time)
       voice = reserve_voice
       @voices[voice] = SourcePlayback.new(source, resolved_bus.index, start_frame, gain_f, pitch_f, pan_f, pending_clock)
       voice
@@ -1116,19 +1073,19 @@ module Garnet::Audio
       check_bus(bus)
       check_gain(target_f)
       validate_tween(tween)
-      @buses[bus.index].gain_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
+      @buses[bus.index].gain_param.tween_to(target_f.to_f64, tween, sample_clock, @sample_rate)
     end
 
     # Smoothly ramps *bus*'s gain to *target* over *duration* starting at *start_frame*.
     def ramp_bus_gain(bus : Bus, target : Number, duration : Time::Span, *,
-                      start_frame : UInt64 = @sample_clock, equal_power : Bool = false) : Nil
+                      start_frame : UInt64 = sample_clock, equal_power : Bool = false) : Nil
       target_f = target.to_f32
       check_owner
       check_bus(bus)
       check_gain(target_f)
       raise ArgumentError.new("Ramp duration cannot be negative") if duration < Time::Span.zero
       frames = (duration.total_seconds * @sample_rate).round.to_u64
-      @buses[bus.index].gain_param.ramp_frames(target_f.to_f64, start_frame, frames, @sample_clock, equal_power: equal_power)
+      @buses[bus.index].gain_param.ramp_frames(target_f.to_f64, start_frame, frames, sample_clock, equal_power: equal_power)
     end
 
     # Apply a snapshot without rebuilding the rack or interrupting playing voices.
@@ -1157,7 +1114,7 @@ module Garnet::Audio
         EffectConfig.check_control(key, value)
         rack = effects(buses[key.bus])
         raise ArgumentError.new("Invalid insert index") unless 0 <= key.index < rack.size
-        rack[key.index].automate(key, value, snapshot.tween_for(key, tween), @sample_clock, @sample_rate)
+        rack[key.index].automate(key, value, snapshot.tween_for(key, tween), sample_clock, @sample_rate)
       end
     end
 
@@ -1225,19 +1182,19 @@ module Garnet::Audio
       check_owner
       check_gain(target_f)
       validate_tween(tween)
-      playback(voice).gain_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
+      playback(voice).gain_param.tween_to(target_f.to_f64, tween, sample_clock, @sample_rate)
     end
 
     # Schedules a sample-accurate gain ramp on *voice* (optionally equal-power
     # for phase-locked adaptive music stem crossfades).
     def ramp_voice_gain(voice : Voice, target : Number, *,
-                        start_frame : UInt64 = @sample_clock,
+                        start_frame : UInt64 = sample_clock,
                         duration_frames : UInt64 = 0_u64,
                         equal_power : Bool = false) : Nil
       target_f = target.to_f32
       check_owner
       check_gain(target_f)
-      playback(voice).gain_param.ramp_frames(target_f.to_f64, start_frame, duration_frames, @sample_clock, equal_power: equal_power)
+      playback(voice).gain_param.ramp_frames(target_f.to_f64, start_frame, duration_frames, sample_clock, equal_power: equal_power)
     end
 
     def pitch(voice : Voice, pitch : Number) : Nil
@@ -1253,7 +1210,7 @@ module Garnet::Audio
       check_pitch(target_f)
       validate_tween(tween)
       state = playback(voice)
-      state.pitch_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
+      state.pitch_param.tween_to(target_f.to_f64, tween, sample_clock, @sample_rate)
     end
 
     def pan(voice : Voice, pan : Number) : Nil
@@ -1267,7 +1224,7 @@ module Garnet::Audio
       check_owner
       check_pan(target_f)
       validate_tween(tween)
-      playback(voice).pan_param.tween_to(target_f.to_f64, tween, @sample_clock, @sample_rate)
+      playback(voice).pan_param.tween_to(target_f.to_f64, tween, sample_clock, @sample_rate)
     end
 
     # Sets per-voice occlusion (`0.0` unobstructed .. `1.0` fully muffled via
@@ -1286,7 +1243,7 @@ module Garnet::Audio
       check_occlusion(occ)
       validate_tween(tween)
       state = playback(voice)
-      state.occlusion_param.tween_to(occ.to_f64, tween, @sample_clock, @sample_rate) if state.is_a?(Occlusion)
+      state.occlusion_param.tween_to(occ.to_f64, tween, sample_clock, @sample_rate) if state.is_a?(Occlusion)
     end
 
     # Returns and clears the pending completion events.
@@ -1321,7 +1278,7 @@ module Garnet::Audio
       check_owner
       check_bus(bus)
       raise Error.new("Too many concurrent bank patterns") if @patterns.size >= @max_voices
-      run.tick if run.next_frame == @sample_clock
+      run.tick if run.next_frame == sample_clock
       enqueue_pattern(run) if run.repeating?
     end
 
@@ -1366,7 +1323,7 @@ module Garnet::Audio
         clip_bytes = buffer_bytes = 0_i64
         @profile_clips.clear
         @voices.each_value do |state|
-          scheduled += 1 if state.pending_clock || state.start > @sample_clock
+          scheduled += 1 if state.pending_clock || state.start > sample_clock
           case state
           in Playback
             virtual_clips += 1 if state.virtual?
@@ -1394,7 +1351,7 @@ module Garnet::Audio
       {% end %}
       rendered = 0
       while run = @patterns.first?
-        frames = run.next_frame - @sample_clock
+        frames = run.next_frame - sample_clock
         break if frames >= output.size // 2
         count = frames.to_i
         if count > 0
@@ -1415,42 +1372,19 @@ module Garnet::Audio
     end
 
     private def render_segment(output, rendered)
-      frames = output.size // 2
-      finish = @sample_clock + frames.to_u64
-      output.fill(0_f32)
-
-      step_clocks_and_modulators(frames, finish)
-      bus_slices = @buses.map(&.ensure_buffer(output.size))
-      render_voices(bus_slices, frames, finish)
-      # At this point buffers hold local voices only. Streams and sources
-      # have advanced, but only inputs that can reach a solo may enter DSP.
-      if @solo_active
-        @buses.each_with_index { |group, i| bus_slices[i].fill(0_f32) unless group.solo_input? }
-      end
-      process_buses(bus_slices, output, frames, finish, rendered)
-      finalize_finished_voices
-      output.map! { |sample| sample.clamp(-1_f32, 1_f32) }
-      @sample_clock = finish
-    end
-
-    private def step_clocks_and_modulators(frames : Int32, finish : UInt64) : Nil
-      return if frames == 0 || (@clocks.empty? && @modulators.empty?)
-      @clocks.each_value(&.prepare_trace(frames))
-      @modulators.each_value(&.prepare_trace(frames))
-
-      frames.times do |frame_idx|
-        frame_clock = @sample_clock + frame_idx.to_u64
-        @clocks.each_value(&.record_trace(frame_idx))
-        @modulators.each_value do |mod|
-          mod.step_frame(frame_idx, frame_clock, @sample_rate, @clocks, @modulators)
+      @engine.mix(output, meter_master: false) do |samples|
+        frames = samples.size // 2
+        finish = sample_clock + frames.to_u64
+        bus_slices = @buses.map(&.ensure_buffer(samples.size))
+        render_voices(bus_slices, frames, finish)
+        # Local streams and sources still advance when soloed out.
+        if @solo_active
+          @buses.each_with_index { |group, i| bus_slices[i].fill(0_f32) unless group.solo_input? }
         end
-        @clocks.each_value do |clock|
-          clock.advance_one(frame_idx, frame_clock, @sample_rate, @clocks, @modulators)
-        end
+        process_buses(bus_slices, samples, frames, finish, rendered)
+        finalize_finished_voices
+        samples.map! { |sample| sample.clamp(-1_f32, 1_f32) }
       end
-
-      @clocks.each_value(&.settle(finish, @modulators))
-      @modulators.each_value(&.finish_block(finish, @sample_rate, @clocks, @modulators))
     end
 
     private def render_voices(bus_slices : Array(Slice(Float32)), frames : Int32, finish : UInt64) : Nil
@@ -1468,7 +1402,7 @@ module Garnet::Audio
           advance_voice_params_silent(state, frames)
         end
       end
-      budget.try &.each do |voice, clip, offset|
+      budget.try &.each_ranked do |voice, clip, offset|
         render_voice(voice, clip, bus_slices[clip.bus], offset, frames, finish)
       end
     end
@@ -1476,12 +1410,12 @@ module Garnet::Audio
     private def render_voice(voice, state, buffer, offset, frames, finish)
       release = state.release.try(&.finish) unless state.is_a?(SourcePlayback)
       if release && release <= finish
-        frames = (release - @sample_clock).to_i
+        frames = (release - sample_clock).to_i
       end
       if ended = mix(state, buffer, offset, frames)
         error = voice_error(state)
         kind = error ? CompletionKind::Failed : CompletionKind::Finished
-        @finished << Completion.new(voice, kind, @sample_clock + ended.to_u64, error)
+        @finished << Completion.new(voice, kind, sample_clock + ended.to_u64, error)
       elsif release && release <= finish
         @finished << Completion.new(voice, :stopped, release)
       else
@@ -1494,14 +1428,14 @@ module Garnet::Audio
       @bus_order.each do |bus_idx|
         group = @buses[bus_idx]
         buf = bus_slices[bus_idx]
-        group.effects.each { |effect| effect.process_mix(buf, @sample_rate, @sample_clock, @clocks, @modulators, rendered) }
+        group.effects.each { |effect| effect.process_mix(buf, @sample_rate, sample_clock, @clocks, @modulators, rendered) }
         group.duck.try { |duck| duck.process(buf, bus_slices[duck.source]) }
         # A disconnected effect tail must not trigger a sidechain.
         buf.fill(0_f32) unless group.solo_input? || group.solo_output?
-        group.notify_taps(buf, @sample_clock, pre_fader: true)
+        group.notify_taps(buf, sample_clock, pre_fader: true)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: true)
         apply_bus_gain(group, buf, frames, finish)
-        group.notify_taps(buf, @sample_clock, pre_fader: false)
+        group.notify_taps(buf, sample_clock, pre_fader: false)
         apply_sends(group, buf, bus_slices, frames, finish, pre_fader: false)
         group.meter = measure_meter(buf, frames, group.meter, rendered)
         if bus_idx == 0
@@ -1535,13 +1469,13 @@ module Garnet::Audio
         next unless route.pre_fader? == pre_fader
         param = route.gain_param
         unless group.routes_to?(@buses[route.target])
-          param.advance_silent(frames, @sample_clock, @clocks, @modulators)
+          param.advance_silent(frames, sample_clock, @clocks, @modulators)
           next
         end
         dest = bus_slices[route.target]
         if param.automated?
           frames.times do |frame_idx|
-            send_gain = param.sample(frame_idx, @sample_clock + frame_idx.to_u64, @clocks, @modulators).to_f32
+            send_gain = param.sample(frame_idx, sample_clock + frame_idx.to_u64, @clocks, @modulators).to_f32
             idx = frame_idx * 2
             dest[idx] += buf[idx] * send_gain
             dest[idx + 1] += buf[idx + 1] * send_gain
@@ -1559,7 +1493,7 @@ module Garnet::Audio
       param = group.gain_param
       if param.automated?
         frames.times do |frame_idx|
-          gain = param.sample(frame_idx, @sample_clock + frame_idx.to_u64, @clocks, @modulators).to_f32
+          gain = param.sample(frame_idx, sample_clock + frame_idx.to_u64, @clocks, @modulators).to_f32
           idx = frame_idx * 2
           buf[idx] *= gain
           buf[idx + 1] *= gain
@@ -1609,7 +1543,7 @@ module Garnet::Audio
       source_rate = state.sound.sample_rate.to_f64
       loop_frames = state.loop_frames
       while offset < frames
-        frame_clock = @sample_clock + offset.to_u64
+        frame_clock = sample_clock + offset.to_u64
         current_gain = state.gain_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
         current_gain = BankRelease.apply(current_gain, frame_clock, state.release)
         current_pan = state.pan_param.sample(offset, frame_clock, @clocks, @modulators).to_f32
@@ -1619,10 +1553,8 @@ module Garnet::Audio
           state.virtual = true
         else
           state.virtual = false if budget
-          left = current_gain * (1_f32 - {current_pan, 0_f32}.max)
-          right = current_gain * (1_f32 + {current_pan, 0_f32}.min)
-          cursor = phase / @sample_rate
-          write_sound_sample(state, cursor, limit, loop_frames, output, offset, left, right, current_occ)
+          state.mix_pcm_frame(state.sound, phase / @sample_rate, output, offset, 2, current_gain, current_pan, current_occ,
+            @sample_rate, loop_frames.try(&.[0]), limit)
         end
         offset += 1
         phase += current_pitch * source_rate
@@ -1637,33 +1569,12 @@ module Garnet::Audio
       nil
     end
 
-    private def write_sound_sample(state : Playback, cursor : Float64, limit : Int32,
-                                   loop_frames : Tuple(Int32, Int32)?, output : Slice(Float32),
-                                   offset : Int32, left : Float32, right : Float32,
-                                   occlusion : Float32) : Nil
-      sound = state.sound
-      frame = cursor.to_i
-      next_frame = frame + 1
-      if next_frame == limit
-        next_frame = loop_frames ? loop_frames[0] : frame
-      end
-      fraction = (cursor - frame).to_f32
-      index = offset * 2
-      current_left = sound.sample(frame, 0)
-      current_right = sound.sample(frame, 1)
-      sample_l = current_left + (sound.sample(next_frame, 0) - current_left) * fraction
-      sample_r = current_right + (sound.sample(next_frame, 1) - current_right) * fraction
-      sample_l, sample_r = state.filter(sample_l, sample_r, occlusion, @sample_rate)
-      output[index] += sample_l * left
-      output[index + 1] += sample_r * right
-    end
-
     private def mix(state : Streaming, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
       {% if flag?(:garnet_profile) %}
         before_time = state.read_time
         before_frames = state.read_frames
       {% end %}
-      ended = state.mix(output, offset, frames, @sample_clock, @clocks, @modulators)
+      ended = state.mix(output, offset, frames, sample_clock, @clocks, @modulators)
       {% if flag?(:garnet_profile) %}
         # Capture reads before completed voices are removed from the mixer.
         @stream_read_time += state.read_time - before_time
@@ -1673,7 +1584,7 @@ module Garnet::Audio
     end
 
     private def mix(state : SourcePlayback, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-      state.mix(output, offset, frames, @sample_rate, @sample_clock, @clocks, @modulators)
+      state.mix(output, offset, frames, @sample_rate, sample_clock, @clocks, @modulators)
     end
 
     private def resolve_voice_offset(state : VoiceState, frames : Int32, finish : UInt64) : Int32?
@@ -1683,23 +1594,23 @@ module Garnet::Audio
         frames.times do |frame_idx|
           if clock.trace_at(frame_idx) >= pending.ticks
             state.pending_clock = nil
-            state.start = @sample_clock + frame_idx.to_u64
+            state.start = sample_clock + frame_idx.to_u64
             return frame_idx
           end
         end
         return
       end
       return if state.start >= finish
-      state.start > @sample_clock ? (state.start - @sample_clock).to_i : 0
+      state.start > sample_clock ? (state.start - sample_clock).to_i : 0
     end
 
     private def advance_voice_params_silent(state : VoiceState, count : Int32) : Nil
-      state.gain_param.advance_silent(count, @sample_clock, @clocks, @modulators)
-      state.pan_param.advance_silent(count, @sample_clock, @clocks, @modulators)
+      state.gain_param.advance_silent(count, sample_clock, @clocks, @modulators)
+      state.pan_param.advance_silent(count, sample_clock, @clocks, @modulators)
       if state.is_a?(Occlusion)
-        state.occlusion_param.advance_silent(count, @sample_clock, @clocks, @modulators)
+        state.occlusion_param.advance_silent(count, sample_clock, @clocks, @modulators)
       end
-      state.pitch_param.advance_silent(count, @sample_clock, @clocks, @modulators)
+      state.pitch_param.advance_silent(count, sample_clock, @clocks, @modulators)
     end
 
     private def settle_voice_params(state : VoiceState, finish : UInt64) : Nil
@@ -1727,27 +1638,20 @@ module Garnet::Audio
       end
     end
 
-    private def register_modulator(mod : Modulator) : ModulatorHandle
-      @next_modulator += 1_u32
-      mod_id = @next_modulator
-      @modulators[mod_id] = mod
-      ModulatorHandle.new(@id, mod_id)
-    end
-
     private def resolve_start_time(at : UInt64, start_time : StartTime) : Tuple(UInt64, ClockTime?)
       case start_time.kind
       in .immediate?
-        if at < @sample_clock
+        if at < sample_clock
           raise ArgumentError.new("A voice start must be at or after the mixer clock")
         end
         {at, nil}
       in .delay?
         delay_frames = (start_time.delay_seconds * @sample_rate).round.to_u64
-        {@sample_clock + delay_frames, nil}
+        {sample_clock + delay_frames, nil}
       in .clock?
         clock_time = start_time.clock_time || raise ArgumentError.new("StartTime::Clock requires a ClockTime")
         raise Error.new("Audio clock does not belong to this mixer") unless @clocks.has_key?(clock_time.clock_id)
-        {@sample_clock, clock_time}
+        {sample_clock, clock_time}
       end
     end
 
@@ -1819,15 +1723,6 @@ module Garnet::Audio
       unless bus.mixer_id == @id && 0 <= bus.index < @buses.size
         raise Error.new("Audio bus does not belong to this mixer")
       end
-    end
-
-    private def lookup_clock(handle : ClockHandle) : Clock
-      if handle.mixer_id == @id
-        if clock = @clocks[handle.id]?
-          return clock
-        end
-      end
-      raise Error.new("Audio clock does not belong to this mixer")
     end
 
     private def lookup_modulator(handle : ModulatorHandle) : Modulator
