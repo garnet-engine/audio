@@ -1,16 +1,18 @@
 # Garnet Audio
 
 An owner-driven stereo mixer, optional default-device output and microphone
-capture, backed by vendored miniaudio 0.11.23. Use the mixer alone for
-headless and offline work.
+capture. [Kino Device](https://github.com/kino-player/kino-device) provides
+the native miniaudio bridge. Use the mixer alone for headless and offline work.
+
+`shards install` builds the bridge automatically. If you skipped postinstall
+scripts, run this from the project that installed the shards.
 
 ```sh
-cmake -S audio/native -B audio/native/build -DCMAKE_BUILD_TYPE=Release
-cmake --build audio/native/build --config Release --parallel
+cmake -P lib/kino-device/native/build.cmake
 ```
 
-On Windows, run the same commands with CMake and Visual Studio 2022 (the C++
-workload, which provides MSVC); they produce `native/build/garnet-audio.lib`.
+On Windows, use CMake and the Visual Studio 2022 C++ workload for MSVC.
+The archive is `lib/kino-device/native/build/kino-device.lib`.
 miniaudio loads WASAPI and its other backends at run time, so nothing else
 needs installing. Without an output device, `Device.new` raises and
 `Plugin.new(device: true)` falls back to its headless mixer.
@@ -1143,7 +1145,15 @@ playback. Only the root Output controls the voice lifetime. To inspect
 events use `PatchSource#trigger_state` with keys such as `intro.finished`
 or `instrument.bed.looped` for a clip inside a subpatch.
 
+`PatchSource.stream_buffer_bytes` measures live read-ahead memory.
+`peak_stream_buffer_bytes` keeps the high-water mark even if the patch
+finishes and frees both stereo channels during its first render.
+
 #### Hold and release a note
+
+To preview a stage in an inspector, use
+`PatchSource.adsr_level(start, target, fraction, curve)` with a fraction
+from zero to one. This uses the same Melody Bay interpolation as playback.
 
 Use an `adsr` node to control one input of a Multiply node and connect an
 oscillator or loop to the other. The original `envelope` remains a one-shot.

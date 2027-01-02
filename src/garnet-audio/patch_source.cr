@@ -11,7 +11,27 @@ module Garnet::Audio
   class PatchSource < SoundSource
     MAX_HITS = MelodyBay::PatchSource::MAX_HITS
 
-    @inner : MelodyBay::PatchSource
+    # Melody Bay opens the per-node buffers together and can release them
+    # inside the very first render. Preserve the measurement, never the buffers.
+    private class Voice < MelodyBay::PatchSource
+      @released_bytes = 0_i64
+
+      def peak_stream_buffer_bytes : Int64
+        {@released_bytes, stream_buffer_bytes}.max
+      end
+
+      def close : Nil
+        @released_bytes = peak_stream_buffer_bytes
+        super
+      end
+    end
+
+    @inner : Voice
+
+    # Inspectors draw the same envelope curve that the renderer samples.
+    def self.adsr_level(start : Float64, target : Float64, fraction : Float64, curve : Float64)
+      MelodyBay::PatchSource.adsr_level(start, target, fraction, curve)
+    end
 
     def initialize(patch : SoundPatch, clips : Hash(String, Sound) = {} of String => Sound,
                    *, streams = {} of String => String,
@@ -26,7 +46,7 @@ module Garnet::Audio
                               end
       end
       @inner = begin
-        MelodyBay::PatchSource.new(patch, buffers, streams: patch_streams, preset: preset)
+        Voice.new(patch, buffers, streams: patch_streams, preset: preset)
       rescue ex : MelodyBay::Error
         raise Error.new(ex.message)
       end
@@ -82,6 +102,10 @@ module Garnet::Audio
 
     def stream_buffer_bytes : Int64
       @inner.stream_buffer_bytes
+    end
+
+    def peak_stream_buffer_bytes : Int64
+      @inner.peak_stream_buffer_bytes
     end
 
     def close : Nil

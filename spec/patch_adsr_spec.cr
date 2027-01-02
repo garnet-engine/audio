@@ -107,7 +107,11 @@ module PatchAdsrSpec
       doc["edges"].as_a << JSON.parse(%({"from":["floor","out"],"to":["shape","sustain"]}))
       source = A::PatchSource.new(A::SoundPatch.from_json(doc))
       source.trigger("key")
-      render(source, 4).should eq([0, 0.0625, 0.25, 0.5625])
+      attack = render(source, 4)
+      attack.should eq([0, 0.0625, 0.25, 0.5625])
+      attack.each_with_index do |level, frame|
+        A::PatchSource.adsr_level(0.0, 1.0, frame / 4.0, 2.0).should eq(level)
+      end
       source.parameter("floor", 0.5)
       render(source, 1).should eq([1])
       source.parameter("floor", 0.25)

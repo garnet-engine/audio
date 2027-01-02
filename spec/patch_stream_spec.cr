@@ -132,6 +132,8 @@ module PatchStreamSpec
         source.render(Slice(Float32).new(128), 48000).should eq(48)
         source.finished?.should be_true
         source.stream_buffer_bytes.should eq(0)
+        source.close
+        source.peak_stream_buffer_bytes.should eq(4096 * 2 * sizeof(Float32))
         mixer = A::Mixer.new
         live = A::PatchSource.new(patch, streams: files)
         voice = mixer.play_source(live)
