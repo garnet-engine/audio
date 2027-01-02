@@ -4,17 +4,20 @@ An owner-driven stereo mixer, optional default-device output and microphone
 capture. [Kino Device](https://github.com/kino-player/kino-device) provides
 the native miniaudio bridge. Use the mixer alone for headless and offline work.
 
-Each `Garnet::Audio::Mixer` renders through a [Kino Mixer](https://github.com/kino-player/kino-mixer)
-engine. The engine advances the sample clock, beat clocks and modulators once
-per render segment. Clock and modulator handles belong to the mixer that made
-them, including clocks passed to an `LfoBuilder`. Garnet keeps the owner-thread
-checks, asset loading, voice handles and routing. PCM playback shares Kino's
-interpolation, occlusion filter and voice budget. The master uses Garnet's
-existing hard clipping so a second soft clip never changes the output.
+Each `Garnet::Audio::Mixer` is a `Kino::Audio::Session`.
+[Kino Mixer](https://github.com/kino-player/kino-mixer) owns the stereo
+render loop, routing, clocks, modulation, voice limits, snapshots, bank
+patterns, adaptive music, multi-listener placement and acoustic transitions.
+[Kino](https://github.com/kino-player/kino)
+connects the session to file, byte and IO decoders. Garnet supplies content
+sources, engine errors, deferred release on the owner thread, profiling and
+game integration. Existing handles belong to the mixer that created them.
+The stereo master hard clips once at output.
 
-Kino also renders buffered streams and procedural `SoundSource` voices.
-Garnet owns decoder lifetimes, profiling and completion events. If a procedural
-source temporarily runs dry, return zero frames with `finished?` false. The
+The optional `kino/melody_bay` bridge renders patches and file-backed clip
+nodes. Garnet loads it automatically. Kino closes finished streams and
+reports completions. If a procedural `SoundSource` temporarily runs dry,
+return zero frames with `finished?` false. The
 mixer retries on the next block and preserves fractional pitch across short
 reads. Set `finished?` when the last frames have been delivered so the mixer
 can close the source at the correct sample.
@@ -114,6 +117,9 @@ The optional scene binding supplies listener-relative gain and pan. Platform
 device-change orchestration remains open. [Scene binding](../audio-scene)
 
 ### Positional audio without a scene
+
+Garnet forwards world vectors to Kino Mixer for both direct and queued
+playback. Positions retain their double precision when saved in acoustic maps.
 
 Create a `SpatialMixer` over a `Mixer`, set its `listeners`, and play sounds
 with a world-space `Position` and audible range. Each listener supplies a
