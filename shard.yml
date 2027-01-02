@@ -20,7 +20,7 @@ dependencies:
     branch: main
   # Pure-Crystal audio codec decoding (WAV, FLAC, MP3 -> raw PCM).
   kino:
-    github: kino-cr/kino
+    github: kino-player/kino
     branch: main
   # OS hardware playback/capture I/O, device enumeration, and WAV recording.
   kino-device:
