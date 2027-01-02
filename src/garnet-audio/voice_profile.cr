@@ -16,20 +16,20 @@ module Garnet::Audio
     def capture_voices(into : Array(VoiceReading), cues : Hash(Voice, Cue)) : Nil
       check_owner
       into.clear
-      @voices.each do |voice, state|
-        kind = case state
-               in Playback       then Profile::AudioVoiceKind::Clip
-               in Stream         then Profile::AudioVoiceKind::Stream
-               in SourcePlayback then Profile::AudioVoiceKind::Source
+      each_voice_sample do |sample|
+        kind = case sample.kind
+               in .clip?   then Profile::AudioVoiceKind::Clip
+               in .stream? then Profile::AudioVoiceKind::Stream
+               in .source? then Profile::AudioVoiceKind::Source
                end
-        status = if state.pending_clock || state.start > sample_clock
-                   Profile::AudioVoiceState::Scheduled
-                 elsif state.is_a?(Playback) && state.virtual?
-                   Profile::AudioVoiceState::Virtual
-                 else
-                   Profile::AudioVoiceState::Playing
+        status = case sample.state
+                 in .scheduled? then Profile::AudioVoiceState::Scheduled
+                 in .playing?   then Profile::AudioVoiceState::Playing
+                 in .virtual?   then Profile::AudioVoiceState::Virtual
+                 in .finished?  then Profile::AudioVoiceState::Finished
+                 in .stopped?   then Profile::AudioVoiceState::Stopped
                  end
-        into << VoiceReading.new(voice, cues[voice]?, status, kind, state.bus, state.gain_param.value.to_f32, state.pan_param.value.to_f32)
+        into << VoiceReading.new(sample.voice, cues[sample.voice]?, status, kind, sample.bus, sample.gain, sample.pan)
       end
     end
   end

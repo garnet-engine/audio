@@ -41,16 +41,7 @@ module Garnet::Audio
       end
 
       {% if flag?(:garnet_profile) %}
-        getter read_frames = 0_i64
-        getter read_time = Time::Span.zero
-
-        protected def read_input(output : Slice(Float32)) : Int32
-          started = Time.instant
-          count = super
-          @read_time += Time.instant - started
-          @read_frames += count
-          count
-        end
+        include Kino::Mixer::StreamProfiling
       {% end %}
     end
 
@@ -71,57 +62,7 @@ module Garnet::Audio
     end
 
     {% if flag?(:garnet_profile) %}
-      # Value-only gauges and cumulative work. The plugin samples these on
-      # the owner thread, then differences totals once per world frame.
-      record ProfileSnapshot, voices : Int32 = 0, scheduled : Int32 = 0,
-        streams : Int32 = 0, sources : Int32 = 0, clip_bytes : Int64 = 0_i64,
-        stream_buffer_bytes : Int64 = 0_i64, render_time : Time::Span = Time::Span.zero,
-        read_time : Time::Span = Time::Span.zero, read_frames : Int64 = 0_i64, virtual_clips : Int32 = 0
-
-      @render_time = Time::Span.zero
-      @stream_read_time = Time::Span.zero
-      @stream_read_frames = 0_i64
-      @profile_clips = Set(UInt64).new
-
-      def profile_snapshot : ProfileSnapshot
-        check_owner
-        scheduled = streams = sources = virtual_clips = 0
-        clip_bytes = buffer_bytes = 0_i64
-        @profile_clips.clear
-        @voices.each_value do |state|
-          scheduled += 1 if state.pending_clock || state.start > sample_clock
-          case state
-          in Playback
-            virtual_clips += 1 if state.virtual?
-            if @profile_clips.add?(state.sound.object_id)
-              clip_bytes += state.sound.frames.to_i64 * 2 * sizeof(Float32)
-            end
-          in Stream
-            streams += 1
-            buffer_bytes += state.buffer_bytes
-          in SourcePlayback
-            sources += 1
-          end
-        end
-        ProfileSnapshot.new(@voices.size, scheduled, streams, sources, clip_bytes,
-          buffer_bytes, @render_time, @stream_read_time, @stream_read_frames, virtual_clips)
-      end
-
-      def render(output : Slice(Float32)) : Nil
-        started = Time.instant
-        super
-        @render_time += Time.instant - started
-      end
-
-      protected def mix_stream(state : Stream, output : Slice(Float32), offset : Int32, frames : Int32) : Int32?
-        return super unless state.is_a?(Streaming)
-        before_time = state.read_time
-        before_frames = state.read_frames
-        ended = super
-        @stream_read_time += state.read_time - before_time
-        @stream_read_frames += state.read_frames - before_frames
-        ended
-      end
+      include Kino::Mixer::SessionProfiling
     {% end %}
   end
 end
