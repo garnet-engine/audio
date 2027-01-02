@@ -1206,6 +1206,7 @@ module Garnet::Audio
         loop do
           # Native releases that GC finalizers deferred to this thread.
           ReleaseQueue.drain_current
+          Kino::Device::ReleaseQueue.drain_current
           want = false
           closed = false
           @lock.synchronize do
@@ -1273,6 +1274,7 @@ module Garnet::Audio
             # The thread ends here: run what is left and drop its queue, so
             # later releases for it run wherever they are finalized.
             ReleaseQueue.retire
+            Kino::Device::ReleaseQueue.retire
           end
         end
       end

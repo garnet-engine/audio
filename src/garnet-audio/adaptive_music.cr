@@ -4,49 +4,8 @@ require "./music_transition"
 require "./music_playlist"
 
 module Garnet::Audio
-  # One synchronized looping stem inside an `AdaptiveMusic` track (`garnet-adaptive-music-v1`).
-  record MusicStem, name : String, sound : String, gain : Float32 = 1.0_f32 do
-    def to_json_any : JSON::Any
-      JSON::Any.new({
-        "name"  => JSON::Any.new(name),
-        "sound" => JSON::Any.new(sound),
-        "gain"  => JSON::Any.new(gain.to_f64),
-      })
-    end
-
-    def self.from_json_any(node : JSON::Any) : self
-      obj = node.as_h? || raise ArgumentError.new("MusicStem must be an object")
-      name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("MusicStem requires name")
-      sound = obj["sound"]?.try(&.as_s?) || raise ArgumentError.new("MusicStem requires sound")
-      gain = (obj["gain"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
-      raise ArgumentError.new("MusicStem gain must be in 0..1") unless (0_f32..1_f32).includes?(gain)
-      new(name, sound, gain)
-    end
-  end
-
-  # One gameplay/zone state mapping stem names to target gains (`0.0..1.0`).
-  record MusicState, name : String, stem_gains : Hash(String, Float32) do
-    def to_json_any : JSON::Any
-      raw = {} of String => JSON::Any
-      stem_gains.each { |stem, val| raw[stem] = JSON::Any.new(val.to_f64) }
-      JSON::Any.new({
-        "name"       => JSON::Any.new(name),
-        "stem_gains" => JSON::Any.new(raw),
-      })
-    end
-
-    def self.from_json_any(name : String, node : JSON::Any) : self
-      obj = node.as_h? || raise ArgumentError.new("MusicState must be an object")
-      raw = obj["stem_gains"]?.try(&.as_h?) || {} of String => JSON::Any
-      gains = {} of String => Float32
-      raw.each do |stem, val|
-        gain = (val.as_f? || val.as_i64?.try(&.to_f64) || raise ArgumentError.new("Stem gain must be numeric")).to_f32
-        raise ArgumentError.new("Stem gain for #{stem} must be in 0..1") unless (0_f32..1_f32).includes?(gain)
-        gains[stem] = gain
-      end
-      new(name, gains)
-    end
-  end
+  alias MusicStem = Kino::Mixer::MusicStem
+  alias MusicState = Kino::Mixer::MusicState
 
   # Time-synced multi-stem adaptive music asset (`garnet-adaptive-music-v1`, `.music.json`).
   class AdaptiveMusic

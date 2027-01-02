@@ -1,33 +1,5 @@
 module Garnet::Audio
-  # Rate at which a `Clock` advances, specified in ticks/second or BPM.
-  struct ClockSpeed
-    enum Kind
-      TicksPerSecond
-      BeatsPerMinute
-    end
-
-    getter kind : Kind
-    getter value : Float64
-
-    def initialize(@kind : Kind, @value : Float64)
-      raise ArgumentError.new("ClockSpeed must be finite and >= 0") unless @value.finite? && @value >= 0.0
-    end
-
-    def self.ticks_per_second(tps : Number) : self
-      new(Kind::TicksPerSecond, tps.to_f64)
-    end
-
-    def self.beats_per_minute(bpm : Number) : self
-      new(Kind::BeatsPerMinute, bpm.to_f64)
-    end
-
-    def ticks_per_second : Float64
-      case @kind
-      in .ticks_per_second? then @value
-      in .beats_per_minute? then @value / 60.0
-      end
-    end
-  end
+  alias ClockSpeed = Kino::Mixer::ClockSpeed
 
   # Handle to a musical/beat clock owned by a `Mixer`.
   record ClockHandle, mixer_id : UInt64, id : ClockId do

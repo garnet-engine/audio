@@ -2,6 +2,9 @@ require "./falloff"
 require "garnet-math/vec"
 
 module Garnet::Audio
+  alias AttenuationModel = Kino::Mixer::Spatial::AttenuationModel
+  alias Emitter = Kino::Mixer::Spatial::Emitter
+
   # Coordinates in the caller's world units. Emitters and listeners share a basis.
   #
   # Every API taking a `Position` also accepts a `Garnet::Math::Vec3`, so
@@ -30,6 +33,11 @@ module Garnet::Audio
     # Converts to a single-precision engine vector.
     def to_vec3 : Garnet::Math::Vec3
       Garnet::Math::Vec3.new(x, y, z)
+    end
+
+    # Converts to a `Kino::Mixer::Vec3`.
+    def to_kino_vec3 : Kino::Mixer::Vec3
+      Kino::Mixer::Vec3.new(x, y, z)
     end
   end
 
@@ -100,20 +108,16 @@ module Garnet::Audio
                          factor : Float64 = 1.0,
                          min_pitch : Float32 = 0.25_f32,
                          max_pitch : Float32 = 4.0_f32) : Float32
-    lp, lv = Position.from(listener_pos), Position.from(listener_vel)
-    sp, sv = Position.from(source_pos), Position.from(source_vel)
-    dx, dy, dz = sp.x - lp.x, sp.y - lp.y, sp.z - lp.z
-    dist = ::Math.hypot(::Math.hypot(dx, dy), dz)
-    return 1_f32 if dist < 1e-6 || factor <= 0.0 || speed_of_sound <= 0.0
-    nx, ny, nz = dx / dist, dy / dist, dz / dist
-    # Positive radial velocity means moving away from the other party.
-    v_listener = (lv.x * nx + lv.y * ny + lv.z * nz) * factor
-    v_source = (sv.x * nx + sv.y * ny + sv.z * nz) * factor
-    max_vel = speed_of_sound * 0.9
-    v_listener = v_listener.clamp(-max_vel, max_vel)
-    v_source = v_source.clamp(-max_vel, max_vel)
-    ratio = (speed_of_sound + v_listener) / (speed_of_sound + v_source)
-    ratio.to_f32.clamp(min_pitch, max_pitch)
+    Kino::Mixer::Spatial.doppler_pitch(
+      Position.from(listener_pos).to_kino_vec3,
+      Position.from(listener_vel).to_kino_vec3,
+      Position.from(source_pos).to_kino_vec3,
+      Position.from(source_vel).to_kino_vec3,
+      speed_of_sound: speed_of_sound,
+      factor: factor,
+      min_pitch: min_pitch,
+      max_pitch: max_pitch,
+    )
   end
 
   # Converts an occlusion factor in `0.0..1.0` (0 = unobstructed, 1 = fully occluded)
@@ -122,10 +126,12 @@ module Garnet::Audio
                             min_cutoff_hz : Float64 = 450.0,
                             max_cutoff_hz : Float64 = 20_000.0,
                             min_gain : Float32 = 0.15_f32) : Tuple(Float32, Float64)
-    occ = occlusion.to_f64.clamp(0.0, 1.0)
-    gain = (1.0 - (1.0 - min_gain) * occ).to_f32
-    cutoff = max_cutoff_hz * ((min_cutoff_hz / max_cutoff_hz) ** occ)
-    {gain, cutoff}
+    Kino::Mixer::Spatial.occlusion_params(
+      occlusion,
+      min_cutoff_hz: min_cutoff_hz,
+      max_cutoff_hz: max_cutoff_hz,
+      min_gain: min_gain,
+    )
   end
 
   # Coordinates accepted by spatial audio placement APIs.

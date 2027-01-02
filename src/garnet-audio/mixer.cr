@@ -57,32 +57,18 @@ module Garnet::Audio
 
     private class Ducker
       getter source : Int32
-      getter gain = 1.0
-      @attack : Float64
-      @release : Float64
+      @inner : Kino::Mixer::Ducker
 
       def initialize(@source : Int32, config : DuckConfig, rate : Int32)
-        @threshold = 10.0**(config.threshold_db / 20.0)
-        @floor = 10.0**(-config.depth_db / 20.0)
-        @attack = coefficient(config.attack_ms, rate)
-        @release = coefficient(config.release_ms, rate)
+        @inner = Kino::Mixer::Ducker.new(config, rate)
       end
 
-      private def coefficient(ms, rate) : Float64
-        ms.zero? ? 0.0 : ::Math.exp(-1000.0 / (ms * rate))
+      def gain : Float64
+        @inner.gain
       end
 
-      def process(samples, key)
-        index = 0
-        while index < samples.size
-          high = {key[index].abs, key[index + 1].abs}.max >= @threshold
-          target = high ? @floor : 1.0
-          @gain = target + (high ? @attack : @release) * (@gain - target)
-          factor = @gain.to_f32
-          samples[index] *= factor
-          samples[index + 1] *= factor
-          index += 2
-        end
+      def process(samples : Slice(Float32), key : Slice(Float32)) : Nil
+        @inner.process(samples, key, channels: 2)
       end
     end
 

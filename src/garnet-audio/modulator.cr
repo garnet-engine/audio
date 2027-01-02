@@ -1,12 +1,5 @@
 module Garnet::Audio
-  # Oscillator waveform shapes for `LfoModulator`.
-  enum LfoWaveform
-    Sine
-    Triangle
-    Saw
-    Square
-    Noise
-  end
+  alias LfoWaveform = Kino::DSP::LfoWaveform
 
   # Handle to a modulator (`LfoModulator` or `TweenerModulator`) owned by a `Mixer`.
   record ModulatorHandle, mixer_id : UInt64, id : ModulatorId
@@ -105,40 +98,59 @@ module Garnet::Audio
     end
   end
 
-  # Low-frequency oscillator modulator supporting free-running Hz or clock-synced phase.
+  # Low-frequency oscillator modulator delegating waveform synthesis to
+  # `Kino::DSP::Lfo`, with support for free-running Hz or clock-synced phase.
   class LfoModulator < Modulator
-    getter waveform : LfoWaveform
-    getter frequency : Float64
-    getter amplitude : Float64
-    getter offset : Float64
-    getter starting_phase : Float64
     getter clock_id : ClockId?
     getter cycles_per_tick : Float64
     getter value : Float64
 
+    @lfo : Kino::DSP::Lfo
     @phase_frames : UInt64 = 0_u64
-    @rng_state : UInt64 = 0x9E3779B97F4A7C15_u64
 
-    def initialize(@waveform : LfoWaveform = LfoWaveform::Sine,
+    def initialize(waveform : LfoWaveform = LfoWaveform::Sine,
                    frequency : Number = 1.0,
                    amplitude : Number = 1.0,
                    offset : Number = 0.0,
                    starting_phase : Number = 0.0,
                    @clock_id : ClockId? = nil,
                    cycles_per_tick : Number = 1.0)
-      @frequency = frequency.to_f64
-      @amplitude = amplitude.to_f64
-      @offset = offset.to_f64
-      @starting_phase = starting_phase.to_f64
       @cycles_per_tick = cycles_per_tick.to_f64
-      validate_params
-      @value = evaluate(wrap_phase(@starting_phase))
+      raise ArgumentError.new("LFO parameters must be finite") unless @cycles_per_tick.finite?
+      @lfo = Kino::DSP::Lfo.new(
+        waveform: waveform,
+        frequency: frequency,
+        amplitude: amplitude,
+        offset: offset,
+        starting_phase: starting_phase,
+      )
+      @value = @lfo.value
+    end
+
+    def waveform : LfoWaveform
+      @lfo.waveform
+    end
+
+    def frequency : Float64
+      @lfo.frequency
+    end
+
+    def amplitude : Float64
+      @lfo.amplitude
+    end
+
+    def offset : Float64
+      @lfo.offset
+    end
+
+    def starting_phase : Float64
+      @lfo.starting_phase
     end
 
     def step_frame(frame_idx : Int32, frame_clock : UInt64, sample_rate : Int32,
                    clocks : Hash(ClockId, Clock), modulators : Hash(ModulatorId, Modulator)) : Nil
       phase = current_phase(frame_idx, sample_rate, clocks)
-      val = evaluate(phase)
+      val = @lfo.evaluate(phase)
       @value = val
       @trace[frame_idx] = val
       @phase_frames += 1_u64 if @clock_id.nil?
@@ -146,67 +158,27 @@ module Garnet::Audio
 
     def finish_block(finish : UInt64, sample_rate : Int32,
                      clocks : Hash(ClockId, Clock), modulators : Hash(ModulatorId, Modulator)) : Nil
-      return if @waveform.noise?
+      return if @lfo.waveform.noise?
       phase = post_block_phase(sample_rate, clocks)
-      @value = evaluate(phase)
-    end
-
-    private def validate_params : Nil
-      unless @frequency.finite? && @frequency >= 0.0
-        raise ArgumentError.new("LFO frequency must be finite and >= 0")
-      end
-      unless @amplitude.finite? && @offset.finite? && @starting_phase.finite? && @cycles_per_tick.finite?
-        raise ArgumentError.new("LFO parameters must be finite")
-      end
+      @value = @lfo.evaluate(phase)
     end
 
     private def current_phase(frame_idx : Int32, sample_rate : Int32, clocks : Hash(ClockId, Clock)) : Float64
       if cid = @clock_id
         ticks = clocks[cid]?.try(&.trace_at(frame_idx)) || 0.0
-        wrap_phase(@starting_phase + ticks * @cycles_per_tick)
+        @lfo.starting_phase + ticks * @cycles_per_tick
       else
-        wrap_phase(@starting_phase + (@phase_frames.to_f64 * @frequency) / sample_rate.to_f64)
+        @lfo.starting_phase + (@phase_frames.to_f64 * @lfo.frequency) / sample_rate.to_f64
       end
     end
 
     private def post_block_phase(sample_rate : Int32, clocks : Hash(ClockId, Clock)) : Float64
       if cid = @clock_id
         ticks = clocks[cid]?.try(&.ticks) || 0.0
-        wrap_phase(@starting_phase + ticks * @cycles_per_tick)
+        @lfo.starting_phase + ticks * @cycles_per_tick
       else
-        wrap_phase(@starting_phase + (@phase_frames.to_f64 * @frequency) / sample_rate.to_f64)
+        @lfo.starting_phase + (@phase_frames.to_f64 * @lfo.frequency) / sample_rate.to_f64
       end
-    end
-
-    private def evaluate(phase : Float64) : Float64
-      raw = case @waveform
-            in .sine?
-              ::Math.sin(phase * 2.0 * ::Math::PI)
-            in .triangle?
-              shifted = wrap_phase(phase + 0.25)
-              1.0 - 4.0 * (shifted - 0.5).abs
-            in .saw?
-              2.0 * phase - 1.0
-            in .square?
-              phase < 0.5 ? 1.0 : -1.0
-            in .noise?
-              next_noise
-            end
-      @offset + @amplitude * raw
-    end
-
-    private def wrap_phase(raw : Float64) : Float64
-      raw - raw.floor
-    end
-
-    private def next_noise : Float64
-      state = @rng_state
-      state ^= state >> 12
-      state ^= state << 25
-      state ^= state >> 27
-      @rng_state = state
-      bits = (state &* 0x2545F4914F6CDD1D_u64) >> 11
-      (bits.to_f64 / (1_u64 << 53).to_f64) * 2.0 - 1.0
     end
   end
 

@@ -27,27 +27,7 @@ module Garnet::Audio
     end
   end
 
-  # One variation entry inside a `SfxGroup`.
-  record VariationEntry, sound : String, weight : Float64 = 1.0, gain : Float32 = 1.0_f32, pitch : Float32 = 1.0_f32 do
-    def to_json_any : JSON::Any
-      JSON::Any.new({
-        "sound"  => JSON::Any.new(sound),
-        "weight" => JSON::Any.new(weight),
-        "gain"   => JSON::Any.new(gain.to_f64),
-        "pitch"  => JSON::Any.new(pitch.to_f64),
-      })
-    end
-
-    def self.from_json_any(node : JSON::Any) : self
-      obj = node.as_h? || raise ArgumentError.new("VariationEntry must be an object")
-      sound = obj["sound"]?.try(&.as_s?) || raise ArgumentError.new("VariationEntry requires sound")
-      weight = obj["weight"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
-      gain = (obj["gain"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
-      pitch = (obj["pitch"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
-      raise ArgumentError.new("Variation weight must be > 0") unless weight > 0.0
-      new(sound, weight, gain, pitch)
-    end
-  end
+  alias VariationEntry = Kino::Mixer::VariationEntry
 
   # One named SFX group with weighted no-repeat shuffle, pitch/gain jitter,
   # cooldowns, voice limits, and sequence/switch modes.
